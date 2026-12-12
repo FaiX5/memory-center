@@ -51,6 +51,9 @@ DEFAULT_EXCLUDES = [
     "**/quarantine/**",
     "**/transcripts/**",
     "**/stubs/**",
+    # Version snapshots are audit/rollback data. They must not be returned as
+    # current context by semantic search: the current note for an ID wins.
+    "**/versions/**",
     "**/*.bak",
     "**/*.tmp",
 ]
