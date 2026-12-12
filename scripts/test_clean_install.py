@@ -47,6 +47,7 @@ from typing import Any, Callable
 LIVE_PLUGIN = Path(os.environ.get("MEMORY_CENTER_LIVE_PLUGIN", str(Path.home() / ".hermes/plugins/memory_center")))
 LIVE_LOCAL_RAG = Path(os.environ.get("MEMORY_CENTER_LIVE_LOCAL_RAG", str(Path.home() / ".hermes/plugins/local_rag")))
 REPO = Path(__file__).resolve().parents[1]
+VERSION = "1.0"
 
 
 class Failure(AssertionError):
@@ -412,11 +413,13 @@ def main() -> int:
     python = Path(args.python).expanduser().resolve()
     model_dir = Path(args.model_dir).expanduser().resolve() if args.model_dir else None
 
-    if work.exists() and any(work.iterdir()):
+    if work.exists():
         if not args.force:
-            print(f"error: work directory already exists: {work} (use --force)", file=sys.stderr)
-            return 2
-        shutil.rmtree(work)
+            if any(work.iterdir()):
+                print(f"error: work directory already exists and is not empty: {work} (use --force)", file=sys.stderr)
+                return 2
+        else:
+            shutil.rmtree(work)
     work.mkdir(parents=True)
 
     suite = Suite()
