@@ -254,7 +254,8 @@ the pre-refactor backup; no migration/deletion/overwrite of production data;
 single repo; isolated environments for install/regression; incremental Git
 checkpoints. No remote is configured and nothing was published/pushed.
 
-Git: code validated at `f47626b`. This closure commit is docs-only; the harness
-re-run on it is the final verification step (expected 13/13/0/1). If a later
-change is required, make a new incremental commit and re-run the clean-room
-harness rather than reverting completed work.
+Git: code validated at `f47626b`; closure commit `844f622` (docs-only) re-ran
+clean 13/13/0/1 (phase3k: report `/tmp/mc_clean_room_phase3k/clean-report.json`,
+log `/tmp/mc_clean_run_k.log`). This amendment is docs-only and does not change
+code. If a later change is required, make a new incremental commit and re-run
+the clean-room harness rather than reverting completed work.
