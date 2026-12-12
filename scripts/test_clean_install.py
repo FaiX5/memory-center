@@ -117,6 +117,11 @@ def write_config(path: Path, paths: dict[str, str], *, worker: bool) -> None:
           dimensions: 768
         performance:
           max_threads: 2
+          # Clean-room hosts often run the Hermes gateway/dashboard, which can
+          # push the host above the production 1.5 threshold.  The product
+          # default stays 1.5; this test setting only keeps the background
+          # index functional without masking a real resource problem.
+          max_loadavg: 2.5
         history_search:
           enabled: false
         pre_llm:
