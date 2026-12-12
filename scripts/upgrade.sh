@@ -231,11 +231,13 @@ else
   info "warning: replaced without a backup; previous tree at $BACKUP_DIR"
 fi
 
-# Remove old files that are absent from the new manifest, then overlay new files.
-# The old manifest was captured before the target was moved to its backup.
-"$PYTHON" - "$TARGET" "$STAGE" "$OLD_MANIFEST_CAPTURE" <<'PY'
+# Remove old tracked files that are absent from the new manifest from the
+# backup, then overlay the new tree. Unknown files (not in the old manifest)
+# are carried forward into the target so user data survives upgrades.
+"$PYTHON" - "$BACKUP_DIR" "$STAGE" "$OLD_MANIFEST_CAPTURE" <<'PY'
 import pathlib, sys
-target = pathlib.Path(sys.argv[1])
+
+backup = pathlib.Path(sys.argv[1])
 stage = pathlib.Path(sys.argv[2])
 old_manifest = pathlib.Path(sys.argv[3])
 
@@ -254,7 +256,7 @@ new = files_in(stage / "MANIFEST.sha256")
 for rel in sorted(old - new):
     if rel in ("install.json", "MANIFEST.sha256"):
         continue
-    p = target / rel
+    p = backup / rel
     if p.is_file() or p.is_symlink():
         p.unlink()
 PY
@@ -262,6 +264,42 @@ PY
 # The old manifest was inside the target; capture it before overwriting.
 # (If it was already removed by the loop above, the diff used the pre-overlay copy.)
 cp -a -- "$STAGE/." "$TARGET/"
+
+# Carry forward unknown files from the backup that the old manifest did not
+# track, so user notes and other unmanaged files survive the upgrade.
+"$PYTHON" - "$BACKUP_DIR" "$TARGET" "$OLD_MANIFEST_CAPTURE" <<'PY'
+import os, pathlib, shutil, sys
+
+backup = pathlib.Path(sys.argv[1])
+target = pathlib.Path(sys.argv[2])
+old_manifest = pathlib.Path(sys.argv[3])
+
+def files_in(manifest: pathlib.Path) -> set[str]:
+    if not manifest.is_file():
+        return set()
+    out = set()
+    for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            out.add(parts[1].lstrip("./"))
+    return out
+
+old = files_in(old_manifest)
+for rel in sorted(files_in(backup) - old):
+    if rel in ("install.json", "MANIFEST.sha256"):
+        continue
+    src = backup / rel
+    if not (src.is_file() or src.is_symlink()):
+        continue
+    dst = target / rel
+    if dst.exists() or dst.is_symlink():
+        continue
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        dst.symlink_to(os.readlink(src))
+    else:
+        shutil.copy2(src, dst)
+PY
 chmod +x -- "$TARGET/scripts/install.sh" "$TARGET/scripts/upgrade.sh" "$TARGET/scripts/uninstall.sh" 2>/dev/null || true
 chmod +x -- "$TARGET/scripts/check_env.py" "$TARGET/scripts/init_runtime.py" 2>/dev/null || true
 

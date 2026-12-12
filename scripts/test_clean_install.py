@@ -251,7 +251,11 @@ def main() -> int:
     from memory_center.indexer import Indexer
 
     MemoryStore, LiteRTEmbeddingGemma, LocalRagService = classes()
-    cfg = load_config(yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {})
+    raw = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+    settings = (((raw.get("plugins") or {}).get("entries") or {}).get("memory_center") or {}).get("settings")
+    if settings is None:
+        settings = raw
+    cfg = load_config(settings)
     cfg.indexer["worker_enabled"] = False
     dimensions = int(cfg.indexer["dimensions"])
     if args.mode == "real":
@@ -571,6 +575,21 @@ def main() -> int:
     write_indexer_tool(tools / "mc_index.py")
 
     def run_indexer(mode: str, config: Path) -> dict[str, Any]:
+        def parse(proc: subprocess.CompletedProcess[str], label: str) -> dict:
+            text = proc.stdout.strip()
+            try:
+                return json.loads(text)
+            except Exception:
+                lines = text.splitlines()
+                if lines:
+                    try:
+                        return json.loads(lines[-1])
+                    except Exception:
+                        pass
+            raise Failure(
+                f"{label} output was not JSON: stdout={text[-1000:]!r} stderr={proc.stderr[-1000:]!r}"
+            )
+
         proc = run(
             [
                 str(python),
@@ -588,7 +607,9 @@ def main() -> int:
             timeout=300,
         )
         try:
-            return json.loads(proc.stdout.strip().splitlines()[-1])
+            return parse(proc, mode)
+        except Failure:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise Failure(
                 f"{mode} output was not JSON: stdout={proc.stdout[-1000:]!r} stderr={proc.stderr[-1000:]!r}"
@@ -665,12 +686,19 @@ def main() -> int:
         env_chat["PYTHONPATH"] = str(target) + os.pathsep + env_chat.get("PYTHONPATH", "")
 
         def parse(proc, label: str) -> dict:
+            text = proc.stdout.strip()
             try:
-                return json.loads(proc.stdout.strip().splitlines()[-1])
-            except Exception as exc:  # noqa: BLE001
-                raise Failure(
-                    f"{label} output was not JSON: stdout={proc.stdout[-1000:]!r} stderr={proc.stderr[-1000:]!r}"
-                ) from exc
+                return json.loads(text)
+            except Exception:
+                lines = text.splitlines()
+                if lines:
+                    try:
+                        return json.loads(lines[-1])
+                    except Exception:
+                        pass
+            raise Failure(
+                f"{label} output was not JSON: stdout={text[-1000:]!r} stderr={proc.stderr[-1000:]!r}"
+            )
 
         proc = run(
             [
