@@ -201,3 +201,26 @@ Plugin-level: scrubbing before indexing/embedding, redacted ledger details, no s
 ## 7. Non-changes (explicit)
 
 No implementation file was edited. No data was moved or deleted. No service was restarted. Nothing was published, committed, or pushed. The backup and ChatGPT import/indexing were not repeated. Phase 1 deliverables are this audit, `docs/CONSOLIDATION_PLAN.md`, and plugin `HANDOVER.md`.
+
+---
+
+## 8. Phase 2 remediation and re-verification (2026-12-12)
+
+This section records the Phase 2 state. Findings F1–F8 above remain historical observations; the remediation below is what is now true. The Phase 1 counts in sections 3 and 6 (22/22, 11 tools) are superseded by the Phase 2 results.
+
+- **F1 — hardcoded paths:** centralized `HERMES_HOME`/`@hermes@`/`~` resolution and `MEMORY_CENTER_*` env overrides are implemented in `config.py`, `retriever.py`, `_local_rag.py`, `dashboard/plugin_api.py`, root `__init__.py`, and the scripts. No `/home/admin` literal remains in plugin code, tests, or public docs.
+- **F2 — packaging:** MIT `LICENSE`, `README.md`, `.gitignore`, `docs/DEPENDENCIES.md`, and `docs/DEPLOYMENT.md` were added. The dashboard bundle is preserved; no source/build reconstruction was attempted.
+- **F4 — private fixture:** `scripts/validate_10_scenarios.py` uses a synthetic DeepSeek-style transcript in a temp vault; `tests/test_memory_center.py` uses synthetic temp-vault content; `scripts/test_tool_contract.py` uses an isolated work directory. The ten-scenario validator passes 10/10.
+- **F5 — history_search:** registered through the Hermes tool interface with `toolset="memory_center"`, config-gated, read-only, snippet-only, and bounded. Automatic retrieval never calls it; archives stay excluded by default.
+- **F6 — runtime drift:** still documented; production remains enabled with `auto_memory_ops: allow`, while the manifest/defaults remain disabled-by-default. This is intentional drift, not a silent change.
+- **F7 — duplicates/stale copies:** no runtime data, `__pycache__`, backups, locks or logs are staged in the plugin; `.gitignore` excludes them. Stale copies outside the plugin remain operational housekeeping.
+- **F8 — security:** unchanged at plugin level. The host-level dashboard token/loopback/no-TLS exposure is still reported and was not remediated in this phase.
+
+### Re-verification
+
+- Full hermetic suite: exit 0, `OK`, 50 tests, including `test_importers` and `HistorySearchTests`.
+- Ten-scenario validator: `10/10 passed`, JSON in a temp directory, synthetic transcript only.
+- Tool contract: 12/12 tools registered, 25 dispatches, all JSON strings/object roots, 0 failures, exit 0. Empty query returns `ok:false`/`query required`; valid probe returns `ok:true` with `privacy.snippets_only=true`, `full_bodies=false`.
+- Production snapshot before/after the full suite: ledger 27 sources/30 versions/205 events; projects 6/12/7/29; 34 top-level vault memory notes; 143 DeepSeek JSONs; 600 ChatGPT JSONs — identical. No production writes from isolated tests.
+- Git: initialized after sanitization, commit `62ad82c` (Phase 2 implementation/docs), clean tree, no remote configured. No push or publish.
+- No gateway restart; no re-import/re-index; no production relocation.
