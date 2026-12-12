@@ -224,11 +224,12 @@ class StubEmbedder:
         norm = math.sqrt(sum(value * value for value in values)) or 1.0
         return [value / norm for value in values]
 
-    def embed_query(self, text: str) -> list[float]:
+    def embed_query(self, text: str, **kwargs) -> list[float]:
         return self._embed(text)
 
-    def embed_document(self, text: str) -> list[float]:
-        return self._embed(text)
+    def embed_document(self, text: str, title: str | None = None, **kwargs) -> list[float]:
+        payload = f"{title}\n{text}" if title else text
+        return self._embed(payload)
 
 
 def main() -> int:
