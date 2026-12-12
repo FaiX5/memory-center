@@ -206,6 +206,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -219,10 +220,13 @@ class StubEmbedder:
         self.dimensions = int(dimensions)
 
     def _embed(self, text: str) -> list[float]:
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        values = [(digest[i % len(digest)] / 255.0) - 0.5 for i in range(self.dimensions)]
-        norm = math.sqrt(sum(value * value for value in values)) or 1.0
-        return [value / norm for value in values]
+        vector = [0.0] * self.dimensions
+        for token in set(re.findall(r"[a-z0-9]+", text.lower())):
+            digest = hashlib.sha256(token.encode("utf-8")).digest()
+            index = int.from_bytes(digest[:8], "big") % self.dimensions
+            vector[index] += 1.0
+        norm = math.sqrt(sum(value * value for value in vector)) or 1.0
+        return [value / norm for value in vector]
 
     def embed_query(self, text: str, **kwargs) -> list[float]:
         return self._embed(text)

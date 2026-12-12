@@ -38,6 +38,41 @@ rows, index hashes, and native sync state remain consistent. A partial restore
 can leave retrieval or indexing inconsistent; the plugin is not designed to
 silently repair mismatched state.
 
+## Code-only rollback (Phase 3)
+
+An upgrade writes a code-only backup to `<target>/memory_center.backup.<timestamp>`
+before replacing the plugin. Runtime data — vault, ledger/projects, local RAG
+index, native memory, and Hermes state — lives outside the plugin and is not
+part of that backup. Rollback restores plugin code only; it does not restore,
+move, or delete runtime data, so memories and conversations created after the
+backup remain.
+
+1. Identify the backup (the upgrade prints it; also
+   `ls -dt <target>/memory_center.backup.* | head -1`).
+2. Roll back the code only:
+   `bash <current plugin>/scripts/upgrade.sh --target <target> --rollback <backup>`
+   This restores the backed-up plugin tree and updates `install.json`; it leaves
+   runtime data untouched.
+3. If the backup is unavailable, restore code from the last known-good Git
+   commit only — reinstall that commit with `scripts/install.sh`, or check it
+   out into the target — then run `scripts/check_env.py`. Do not check out or
+   restore runtime data, and do not run a data migration as part of the
+   rollback.
+4. Verify before use:
+   - `check_env.py` passes for the rolled-back plugin and the expected local_rag
+     version;
+   - `plugin.yaml` version matches the rollback target;
+   - ledger/projects tables and counts, vault files, and the RAG index are
+     unchanged from before the rollback;
+   - memories/conversations created after the backup are present (spot-check a
+     known note/ID and the vault).
+5. Do not restart or reload the Hermes gateway without operator approval.
+   Restart/reload only through the normal operator process after verification;
+   a code swap does not imply a running-process reload.
+6. If the failure is in runtime data rather than plugin code, rollback will not
+   fix it. Use the documented vault + database backup/restore together and stop
+   before deleting anything.
+
 ## Tests and isolation
 
 All bundled tests and the ten-scenario validator create temporary vaults,
