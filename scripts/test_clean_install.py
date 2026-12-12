@@ -228,7 +228,7 @@ class StubEmbedder:
         return self._embed(text)
 
     def embed_document(self, text: str, title: str | None = None, **kwargs) -> list[float]:
-        payload = f"{title}\n{text}" if title else text
+        payload = f"{title} {text}" if title else text
         return self._embed(payload)
 
 
