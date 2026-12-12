@@ -237,8 +237,9 @@ Phase 3 delivered (single plugin repo, no unrelated architecture changes):
 Validation matrix (all clean-room): install/upgrade/uninstall; 12/12 tool
 contracts; direct retrieval; background indexing/save; importer dry runs;
 upgrade data; repeated install; dashboard; uninstall/reinstall; contracts after
-reinstall. Real-model smoke is optional and was not run; x86_64/WSL2 remain
-theoretical.
+reinstall. Phase 3's stub clean-room did not run the real model; Phase 4 ran a
+separate isolated real-model validation (section 9). x86_64/WSL2 remain
+theoretical/not executed.
 
 Rollback is code-only:
 `bash <current plugin>/scripts/upgrade.sh --target <target> --rollback <backup>`
@@ -254,8 +255,79 @@ the pre-refactor backup; no migration/deletion/overwrite of production data;
 single repo; isolated environments for install/regression; incremental Git
 checkpoints. No remote is configured and nothing was published/pushed.
 
-Git: code validated at `f47626b`; closure commit `844f622` (docs-only) re-ran
-clean 13/13/0/1 (phase3k: report `/tmp/mc_clean_room_phase3k/clean-report.json`,
-log `/tmp/mc_clean_run_k.log`). This amendment is docs-only and does not change
+Git: Phase 3 code validated at `f47626b`; closure commit `844f622` (docs-only)
+re-ran clean 13/13/0/1 (phase3k: report `/tmp/mc_clean_room_phase3k/clean-report.json`,
+log `/tmp/mc_clean_run_k.log`). The baseline tag `phase3-baseline` remains on
+`74b2b8b`. Phase 4 commits after the baseline are:
+`5ddaeb3` (exclude `vault/versions/**` from the index), `b8cfad7` (background
+retry), `b8a3108` / `0db00a5` (test-only load thresholds). Clean-room phase4e
+at `0db00a5` passed 13/13/0/1 (`/tmp/mc_clean_room_phase4e/clean-report.json`,
+`/tmp/mc_clean_run_phase4e.log`). This section is docs-only; it does not change
 code. If a later change is required, make a new incremental commit and re-run
 the clean-room harness rather than reverting completed work.
+
+## 9. Phase 4: real-model and cross-platform status (2026-12-13)
+
+Phase 4 scope: the skipped real EmbeddingGemma smoke in isolation; real
+embedding/indexing/semantic retrieval/memory-save/restart persistence; Raspberry
+Pi resource measurements; ARM64 dependency/hardcoded-path/binary/platform
+assumption audit; an ARM64 + x86_64 Ubuntu/WSL2 installation package (x86_64
+untested/unclaimed); documentation of code vs platform dependencies vs config vs
+portable user data; the cross-installation synchronization requirements list;
+and cleanup of superseded Phase 3 test environments while preserving final
+reports/evidence.
+
+Status:
+
+- **Real model (isolated `/tmp/mc_phase4_real`):** model load 9.387 s; initial
+  index 27.528 s; update/re-index 15.117 s; unchanged re-index after the
+  version-exclusion change 0.038 s; five retrieval queries 6.739–8.410 s each;
+  final run wall 49.431 s, CPU 85.23 s user + 0.82 s system (86.05 s total),
+  peak RSS 457.0 MB; data 316,410 bytes/9 files, vault 2,158 bytes/5 files;
+  ledger 4 sources/5 versions; restart reload 10.375–11.955 s with retrieval
+  correct. The corrected `phase4-alpha` is returned top after the fix; the
+  pre-fix restart showed the superseded version. Commit `5ddaeb3` excludes
+  `vault/versions/**` from the index while retaining snapshots for audit/rollback.
+- **Clean-room:** phase4e at `0db00a5` passed 13/13/0/1 with the stub embedder
+  (`--skip-real-model`); phase3j/phase3k also passed 13/0/1. The clean-room is
+  pipeline/stub validation; the real-model run is separate.
+- **Audit:** 47 tracked files, no compiled/architecture-specific binaries;
+  operational paths use config/`~`/env overrides; `/home/admin` appears only in
+  historical docs, the test harness default `--hermes-agent` path, and prose;
+  platform strings are limited to reporting/testing/`check_env.py`; dependencies
+  are pure Python/local_rag 1.6.0 plus optional model assets. x86 emulation was
+  not run (qemu-user-static is an available Debian candidate, but no QEMU
+  user-emulation test was performed).
+- **Package:** a source tarball is prepared from Git-tracked files at
+  `dist/memory-center-0.1.0-20261213.tar.gz` with `dist/SHA256SUMS`; it contains
+  no runtime data, vault contents, credentials, or production paths. ARM64 is
+  validated by the clean-room/real-model runs; x86_64 Linux and WSL2 are **not
+  tested**, so no compatibility claim is made. The installer contains no
+  platform-specific binaries; architecture neutrality is not execution evidence.
+- **Documentation:** `docs/CROSS_PLATFORM.md` records the validation matrix and
+  the code/platform-dependency/config/portable-data boundaries.
+  `docs/SYNC_REQUIREMENTS.md` is a requirements-only list for future
+  cross-installation synchronization (identity, versioning, ordering, conflicts,
+  integrity, restore, compatibility, acceptance criteria); it implements nothing.
+  `docs/DEPENDENCIES.md` section 5.1 records the isolated real-model metrics.
+- **Cleanup:** deleted superseded Phase 3 clean-room workspaces (`/tmp/mc_clean_room_phase3`
+  and `_b`–`_i`) and their logs, keeping phase3j/phase3k reports/logs; deleted
+  superseded Phase 4 clean-room workspaces `_phase4`–`_phase4d`, keeping
+  `_phase4e`; removed failed/idempotent/import probe work directories while
+  keeping final reports and isolated real-model evidence.
+- **Constraints honored:** no production memory writes; no gateway restart; no
+  external publish; no synchronization implementation; no x86_64 compatibility
+  claim; no migration/deletion/overwrite of production data. Single repo,
+  incremental commits, isolated environments.
+
+Limitations: the clean-room uses a stub embedder; the real-model run is one
+isolated Pi run, not a benchmark/load test; retrieval latency is high (6.7–8.4 s
+per query); x86_64/WSL2 remain untested; the live customized local_rag is
+nonstandard (upstream 1.6.0 is the clean-install dependency); synchronization is
+not implemented.
+
+Next steps (only with separate approval): run an x86_64/WSL2 test matrix if the
+user wants compatibility evidence; run a dedicated real-model load/repeatability
+benchmark if the user wants more than one isolated run; implement synchronization
+only as a separate change with backup/rollback and tests; publish only after a
+destination is named.

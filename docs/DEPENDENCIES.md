@@ -100,22 +100,55 @@ It verifies plugin discovery/registration, all 12 tool contracts, database initi
 
 **Current result:** PASS (13 passed, 0 failed, 1 skipped) — clean-room run
 on 2026-12-13 from a clean Git checkout (`/tmp/mc-clean-src`, commit
-`f47626b`) with pristine upstream `local_rag` 1.6.0, Python 3.14.9 (ARM64),
+`0db00a5`) with pristine upstream `local_rag` 1.6.0, Python 3.14.9 (ARM64),
 and the deterministic stub embedder; the real EmbeddingGemma smoke test was
 skipped by explicit `--skip-real-model`. Harness: `scripts/test_clean_install.py`
-with `--work /tmp/mc_clean_room_phase3j --force --local-rag
+with `--work /tmp/mc_clean_room_phase4e --force --local-rag
 /tmp/upstream-lr160/local_rag --hermes-agent $HOME/.hermes/hermes-agent
 --python <arm64 Python 3.14.9> --skip-real-model`; report
-`/tmp/mc_clean_room_phase3j/clean-report.json`, log `/tmp/mc_clean_run_j.log`.
-The harness covers install from a Git archive, runtime initialization, all 12
-tool contracts through the real plugin loader, DB initialization and retrieval,
-background worker indexing, ChatGPT/DeepSeek importer dry runs, upgrade with
-selective deletion and user-data preservation, runtime-data/retrieval
+`/tmp/mc_clean_room_phase4e/clean-report.json`, log `/tmp/mc_clean_run_phase4e.log`.
+The earlier phase3j/phase3k runs also passed 13/0/1 at commits `f47626b` /
+`74b2b8b`. The harness covers install from a Git archive, runtime initialization,
+all 12 tool contracts through the real plugin loader, DB initialization and
+retrieval, background worker indexing, ChatGPT/DeepSeek importer dry runs,
+upgrade with selective deletion and user-data preservation, runtime-data/retrieval
 preservation after upgrade, idempotent repeated install, dashboard
 health/overview/projects, uninstall with data kept, reinstall with data kept,
 and 12/12 tool contracts after reinstall. The stub embedder is deterministic
 (token hash, L2-normalized) so retrieval results are reproducible; the real
-model smoke test remains optional and is not claimed.
+model smoke test is a separate isolated run and is not part of this stub result.
+
+### 5.1 Phase 4 real-model validation (isolated, not the clean-room stub)
+
+The real EmbeddingGemma validation ran in an isolated runtime (`/tmp/mc_phase4_real`)
+against the installed plugin and pristine upstream `local_rag` 1.6.0, with the
+EmbeddingGemma 300M seq512 mixed-precision asset, 768 dimensions, and 2 threads.
+No production memory, gateway restart, or external publish was involved.
+
+Measured results:
+
+- Model load **9.387 s**; initial index of four notes **27.528 s**; update one
+  note and re-index **15.117 s**; unchanged re-index after the version-exclusion
+  change **0.038 s**.
+- Retrieval **6.739–8.410 s per query** across five queries; every query returned
+  the expected current source. The corrected `phase4-alpha` note (hash
+  `927d4070…`) is top; the superseded version is not returned after the fix.
+- Final run: wall **49.431 s**, CPU **85.23 s user + 0.82 s system = 86.05 s**,
+  peak RSS **457.0 MB**.
+- Ledger after update: **4 sources / 5 versions** (versions retained for
+  audit/rollback); disk payload: data **316,410 bytes / 9 files**, vault
+  **2,158 bytes / 5 files**.
+- Restart persistence: model reload **10.375–11.955 s**; retrieval remained
+  correct. The pre-fix restart check showed the superseded `phase4-alpha`
+  version; the post-fix final run shows the current note.
+- The version-exclusion commit is `5ddaeb3` (`Exclude superseded memory versions
+  from semantic index`); it adds `**/versions/**` to `DEFAULT_EXCLUDES`. Snapshots
+  remain for audit/rollback but are not indexed as current context.
+
+These are measurements from one isolated Pi run, not a benchmark suite or a
+guarantee for other hardware/loads. Retrieval latency is high for this Pi
+configuration; no performance change was made here. x86_64/WSL2 remain
+untested; see `docs/CROSS_PLATFORM.md`.
 
 The harness was hardened during Phase 3: it loads the nested
 `plugins.entries.memory_center.settings` before indexing, parses JSON output
