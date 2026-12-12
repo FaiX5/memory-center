@@ -1,0 +1,59 @@
+# Memory Center — sanitized example configuration
+#
+# Copy this block into your Hermes config.yaml under plugins.entries.memory_center,
+# or point scripts/init_runtime.py at a file that contains this block.
+# No credentials, private paths, or production data are included.
+#
+# The plugin is disabled by default. Enable it with "enabled: true" only after
+# you have reviewed the paths below. The vault must be readable; memory writes
+# create/update notes in <vault_root>/<memory_dir>.
+
+plugins:
+  enabled:
+    - memory_center
+  entries:
+    memory_center:
+      enabled: true
+      settings:
+        # Where the Obsidian vault lives. The plugin never moves this directory.
+        vault_root: "~/AI/Obsidian"
+        # Note files live here. "memory" is the default.
+        memory_dir: "memory"
+        # Versioned snapshots of changed memories, under the vault.
+        versions_dir: "versions"
+
+        # Runtime data lives outside the plugin repository. "@" is replaced by
+        # HERMES_HOME (default ~/.hermes); "~" is expanded by the config loader.
+        ledger_path: "@hermes@/memory-center/ledger.sqlite3"
+        projects_db: "@hermes@/memory-center/projects.sqlite3"
+        local_rag_db: "@hermes@/local-rag/memory.db"
+        native_memory_dir: "@hermes@/memories"
+        namespace: "default"
+
+        indexer:
+          manifest_path: "@hermes@/memory-center/localrag-vault-index.json"
+          # Background scanning. Set false for a single "index now" workflow.
+          worker_enabled: true
+          scan_interval_seconds: 300
+          drain_interval_seconds: 30
+          max_files_per_job: 200
+          max_queue_per_drain: 50
+          max_file_mb: 5
+          dimensions: 768
+
+        # history_search is explicitly invoked, read-only and bounded. It is not
+        # part of automatic context injection. Defaults limit results and snippet
+        # length; include_transcripts must be true to read archive transcripts.
+        history_search:
+          enabled: false
+          max_results: 10
+          max_chars_per_result: 1200
+          include_transcripts: true
+
+        # Deterministic hooks are off by default. Enable only after review.
+        pre_llm:
+          enabled: false
+        write:
+          enabled: false
+        native_sync:
+          enabled: false

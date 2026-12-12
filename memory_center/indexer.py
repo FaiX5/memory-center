@@ -227,19 +227,19 @@ class Indexer:
     def _resources(self) -> tuple[Any, CountingEmbedder]:
         if self._service is not None:
             return self._service, self._counting  # type: ignore[return-value]
-        if self._store is None or self._embedder is None:
-            from ._local_rag import classes
+        from ._local_rag import classes
 
-            MemoryStore, LiteRTEmbeddingGemma, LocalRagService = classes()
-
-            self._store = self._store or MemoryStore(
+        MemoryStore, LiteRTEmbeddingGemma, LocalRagService = classes()
+        if self._store is None:
+            self._store = MemoryStore(
                 self.cfg.local_rag_db, dimensions=int(self.cfg.indexer["dimensions"])
             )
-            if self._embedder is None:
-                self._embedder = LiteRTEmbeddingGemma(
-                    dimensions=int(self.cfg.indexer["dimensions"]),
-                    num_threads=int(self.cfg.performance["max_threads"]),
-                )
+        if self._embedder is None:
+            self._embedder = LiteRTEmbeddingGemma(
+                dimensions=int(self.cfg.indexer["dimensions"]),
+                num_threads=int(self.cfg.performance["max_threads"]),
+            )
+        if self._counting is None:
             self._counting = CountingEmbedder(self._embedder)
         service = self._service or LocalRagService(
             store=self._store,
@@ -555,9 +555,28 @@ class Indexer:
         service, _ = self._resources()
         old_source = old.get("source") or f"{SOURCE_PREFIX}{old_rel}"
         new_source = f"{SOURCE_PREFIX}{new_rel}"
+        store = getattr(service, "store", None)
+        move_source = getattr(store, "move_source", None)
+        if move_source is None:
+            # Compatibility adapter: upstream store builds without move_source().
+            # Delete the old chunks and index the new path so the rename is
+            # still complete, just without the vector-preserving shortcut.
+            self._delete_one(manifest, old_rel, run_id, reason="rename_adapter_delete_old", info=old)
+            result = self._index_one(manifest, {"action": "index", "rel": new_rel}, run_id)
+            result["old_rel"] = old_rel
+            result["fallback"] = "delete_then_index"
+            return result
         moved = 0
         try:
-            moved = int(service.store.move_source(self.cfg.namespace, old_source, new_source, metadata_path=new_rel))
+            moved = int(move_source(self.cfg.namespace, old_source, new_source, metadata_path=new_rel))
+        except AttributeError:
+            # A build that removed move_source() after this check: fall back
+            # rather than leaving the old chunks orphaned.
+            self._delete_one(manifest, old_rel, run_id, reason="rename_adapter_delete_old", info=old)
+            result = self._index_one(manifest, {"action": "index", "rel": new_rel}, run_id)
+            result["old_rel"] = old_rel
+            result["fallback"] = "delete_then_index"
+            return result
         except Exception as exc:  # noqa: BLE001
             return {"status": "failed", "old_rel": old_rel, "rel": new_rel, "error": f"{type(exc).__name__}: {exc}"}
         if moved == 0:

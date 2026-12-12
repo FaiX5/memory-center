@@ -1,14 +1,33 @@
-# HANDOVER — Memory Center (Phase 2, 2026-12-12)
+# HANDOVER — Memory Center (Phase 2 complete, 2026-12-12)
 
-**Status:** Phase 2 packaging, portable paths, synthetic fixtures, and the
-`history_search` tool integration are implemented and smoke-tested. Final 2E
-regression, production-baseline comparison, and local Git init/commit remain
-gated. Nothing has been committed, pushed, or published.
+**Status:** Phase 2 implementation, portable paths, synthetic fixtures, bounded
+`history_search`, packaging, regression, and local Git are complete and validated.
+No remote repository, publish, re-import/re-index, data relocation, or gateway
+restart was performed.
+
+**Scope freeze:** No semantic retrieval enhancements, dashboard redesign, or
+other unrelated feature development was undertaken. The dashboard bundle is
+preserved as compiled output; its original source/build configuration was not
+located and was not reconstructed.
+
+**Gateway:** No restart was performed inside this session. If the running
+gateway must reload these plugin changes, run from a separate shell outside the
+gateway:
+
+```bash
+hermes gateway restart
+hermes gateway status
+```
+
+Do not run those commands from inside the active gateway/session. No operation
+in this phase required a restart; this is the fallback command for the operator.
 
 **Live plugin root:** `$HOME/.hermes/plugins/memory_center/`
 **Live enablement:** runtime `plugins.entries.memory_center` is enabled with
 `auto_memory_ops: allow`; `plugin.yaml` defaults remain disabled-by-default.
 This is documented production drift, not a code defect.
+**Local Git:** commits `62ad82c` and `84f3532`; clean tree at `84f3532`; no
+remote configured.
 
 ---
 
@@ -57,17 +76,51 @@ This is documented production drift, not a code defect.
   deployment notes. The working dashboard bundle is preserved; no source/build
   reconstruction was attempted because the original source was not located.
 
+### 2A — Exact file relocations and inventory
+
+**Relocations: none.** No file was moved into or out of the plugin. All Phase 2
+work was in-place edits or new files under `$HOME/.hermes/plugins/memory_center/`.
+
+New files:
+
+| File | Purpose |
+|---|---|
+| `memory_center/importers.py` | Reusable ChatGPT zip/per-session JSON/vault-note conversion and merge logic |
+| `scripts/import_chatgpt_export.py` | CLI wrapper; dry-run by default, `--apply` writes |
+| `scripts/unify_obsidian_sessions.py` | CLI wrapper; dry-run by default, `--apply` writes |
+| `tests/test_importers.py` | Synthetic importer fixtures |
+| `README.md` | Install, requirements, enablement, portability notes |
+| `LICENSE` | MIT |
+| `.gitignore` | Excludes runtime/build artifacts and data |
+| `docs/DEPENDENCIES.md` | Hermes core APIs, `local_rag` 1.6.0, observed modifications |
+| `docs/DEPLOYMENT.md` | Path model, backups, isolation, operational constraints |
+| `docs/AUDIT.md` | Phase 1 audit plus Phase 2 remediation/re-verification |
+| `docs/CONSOLIDATION_PLAN.md` | Consolidation plan plus Phase 2 execution record |
+
+Modified files (in place):
+
+`memory_center/config.py`, `memory_center/retriever.py`,
+`memory_center/_local_rag.py`, `memory_center/tools.py`, root `__init__.py`,
+`dashboard/plugin_api.py`, `plugin.yaml`,
+`scripts/validate_10_scenarios.py`, `scripts/test_tool_contract.py`,
+`tests/test_memory_center.py`, `tests/test_redaction.py`, `HANDOVER.md`.
+
+External scripts left in place, not moved or re-run:
+`$HOME/scripts/import_chatgpt_sessions.py`,
+`$HOME/scripts/batch_d_sessions.py`,
+`$HOME/scripts/unify_obsidian_sessions.py`. The frozen staging backup
+`$HOME/.hermes/memory-center/backups/staging-2026-12-11` and
+`$HOME/.hermes/memory-center/PHASE2_BASELINE.txt` remain unchanged.
+
 ## 3. Verified
 
 - 27/27 Python files parse (0 syntax errors).
-- Full hermetic suite passes, including `test_importers` and
-  `HistorySearchTests`; run with `PYTHONDONTWRITEBYTECODE=1`.
-- Ten-scenario validation passes 10/10 with the synthetic transcript.
-- Config smoke test: defaults resolve to `~/AI/Obsidian`,
-  `@hermes@/memory-center/ledger.sqlite3`, etc.; disabled plugin raises
-  `PermissionError`; env overrides redirect paths into a temp directory.
-- No production data was written by these checks; all runs used isolated temp
-  directories or read-only checks.
+- Full hermetic suite: **50 tests, exit 0, `OK`**, including `test_importers` and `HistorySearchTests`; run with `PYTHONDONTWRITEBYTECODE=1`.
+- Ten-scenario validation: **10/10 passed**, JSON report in a temp directory, synthetic DeepSeek-style transcript only.
+- Tool contract: **12/12 tools registered, 25 dispatches, 0 failures**, exit 0. Empty query returns `ok:false`/`query required`; valid probe returns `ok:true` with `privacy.snippets_only=true` and `full_bodies=false`.
+- Config smoke test: defaults resolve to `~/AI/Obsidian`, `@hermes@/memory-center/ledger.sqlite3`, etc.; disabled plugin raises `PermissionError`; env overrides redirect paths into a temp directory.
+- Production snapshot before/after the full suite was identical: ledger 27 sources/30 versions/205 events; projects 6/12/7/29; 34 top-level vault memory notes; 143 DeepSeek JSONs; 600 ChatGPT JSONs. No production data was written by these checks; all runs used isolated temp directories or read-only checks.
+- Local Git: clean tree at `84f3532`; no remote.
 
 ## 4. Known issues / open items
 
@@ -80,18 +133,48 @@ This is documented production drift, not a code defect.
    They are external and must be re-validated on upgrade.
 4. Stale `__pycache__` copies and a `.bak`/lock file exist outside the plugin;
    they are not shipped by the plugin and should be pruned operationally.
-5. The tool contract harness requires a Hermes Python environment with
-   `ruamel.yaml`; the system interpreter in this session lacks it, so the
-   harness has not been re-run after the Phase 2 edits. The unit-level
-   `history_search` and tool-schema tests pass.
+5. The running gateway was not restarted, so the new plugin registration may
+   not be live until the operator performs an external restart/reload. If a
+   restart is required, run `hermes gateway restart` from a separate shell
+   outside the gateway, then `hermes gateway status`. Do not run it from inside
+   the active session.
+6. The tool contract harness was run with `ruamel.yaml` installed only to an
+   isolated `--target /tmp/mc_py_deps` and used via `PYTHONPATH`; that is a
+   test-environment detail, not a runtime dependency change.
 
-## 5. Remaining 2E gate
+## 5. Phase 2 closure and next action
 
-Run the full suite, the ten-scenario validator, and the tool contract harness
-(if the Hermes environment is available); verify archive counts/hashes and
-ledger/projects counts against `PHASE2_BASELINE.txt`; confirm no production
-writes; then initialize local Git after sanitization and commit without a
-remote. Do not restart the gateway from inside this session.
+Phase 2 is closed. The remaining 2E gate has been satisfied: full suite 50/50,
+validator 10/10, tool contract 12/12 with 0 failures, production snapshot
+unchanged, and local Git clean at `84f3532`.
+
+No gateway restart was performed. No operation in this phase required one. If
+the running gateway must reload the new plugin registration, the operator should
+run, from a separate shell outside the gateway:
+
+```bash
+hermes gateway restart
+hermes gateway status
+```
+
+Do not run that from inside the active session. If the operator prefers not to
+restart, the plugin directory and commits remain valid; the running process may
+continue with the previously loaded plugin state.
+
+Next recommended action (in order):
+
+1. Decide whether an external `hermes gateway restart` is needed to make the
+   Phase 2 tool registration live. Do not do it from inside this session.
+2. If dashboard source/build configuration is later required, locate or restore
+   the original frontend/build inputs before any rebuild. Otherwise keep the
+   compiled bundle as-is; no redesign is in scope.
+3. Optionally prune stale `__pycache__`/`.bak`/lock files outside the plugin
+   after confirming they are not live runtime files.
+4. Do not begin Phase 3/semantic/dashboard/unrelated feature work without a new
+   decision and approval.
+
+No re-import/re-index, data relocation, production write, remote, publish, or
+gateway restart was performed.
 
 ## 6. Re-verify (read-only)
 
@@ -118,3 +201,7 @@ Keep test data synthetic. Do not re-import or re-index existing conversation
 history, relocate production data, modify Hermes core files, restart the
 gateway from inside the active session, or publish/push without explicit
 approval. Do not print tokens or private transcript contents.
+
+Scope freeze: no semantic retrieval enhancements, dashboard redesign, or other
+unrelated feature development. The dashboard bundle remains compiled output;
+its original source/build configuration was not located and was not reconstructed.

@@ -1,10 +1,12 @@
-# Memory Center — Phase 1 Consolidation Plan
+# Memory Center — Consolidation Plan (Phase 2 executed)
 
 **Date:** 2026-12-12 (UTC+04)
 **Live plugin root (unchanged):** `$HOME/.hermes/plugins/memory_center/`
-**Status:** Phase 1 complete. This is a plan only. No source, data, service, or configuration change has been made; nothing has been committed, pushed, or published.
+**Status:** Phase 1 complete. Phase 2 implementation, regression, and local Git are complete. No Phase 3, semantic retrieval enhancement, dashboard redesign, or unrelated feature work was undertaken. No remote repository, publish, data relocation, or gateway restart was performed.
 
 > **Publication note:** sanitized 2026-12-12. Machine-specific paths are shown as `$HOME`; no private transcript identifier remains. Keep this internal unless a public review is approved.
+
+> **Scope freeze:** No semantic retrieval enhancements, dashboard redesign, or other unrelated feature development. The dashboard bundle remains compiled output; its original source/build configuration was not located and was not reconstructed.
 
 ---
 
@@ -23,9 +25,9 @@
 | Phase | Scope | Files touched | Gate to next phase |
 |---|---|---|---|
 | **1 — Audit + plan** (done) | Inventory, classification, findings, consolidation plan, handover | New: `docs/AUDIT.md`, `docs/CONSOLIDATION_PLAN.md`, `HANDOVER.md`; append to `$HOME/HANDOVER.md` | User review of this plan |
-| **2 — Packaging hygiene + portable paths** | License/readme/gitignore, remove build junk, parameterize absolute paths, machine-proof the scripts | `memory_center/config.py`, `retriever.py`, `_local_rag.py`, `dashboard/plugin_api.py`, root `__init__.py`, `scripts/test_tool_contract.py`, `scripts/validate_10_scenarios.py`, plus new `README.md`, `LICENSE`, `.gitignore`, `docs/DEPENDENCIES.md`, `docs/DEPLOYMENT.md`; delete `__pycache__` and stale copies | 22/22 hermetic tests, tool contract 11/11, import + config reload, defaults resolve to the same live paths |
-| **3 — Maintainability** | Dashboard source/build, `history_search` exposure decision, synthetic fixtures, CI | `dashboard/src/*`, `dashboard/package.json`, build config, `tools.py`/`__init__.py` (tool registration), test fixtures, `.github/workflows/` (optional) | Same gates + dashboard build + history_search decision exercised |
-| **4 — Publish / portable** | Git init, private repo first, clean-room install test, then optional live switch | `.gitignore`/git metadata, remote config, release notes | Clean clone installs and passes gates with no private data; live switch only with explicit approval |
+| **2 — Packaging hygiene + portable paths + validation** (done) | Importers, packaging, path parameterization, privacy/synthetic fixtures, bounded `history_search`, regression, local Git | New: `memory_center/importers.py`, `scripts/import_chatgpt_export.py`, `scripts/unify_obsidian_sessions.py`, `tests/test_importers.py`, `README.md`, `LICENSE`, `.gitignore`, `docs/DEPENDENCIES.md`, `docs/DEPLOYMENT.md`; modified: `config.py`, `retriever.py`, `_local_rag.py`, `tools.py`, root `__init__.py`, `dashboard/plugin_api.py`, `plugin.yaml`, `scripts/validate_10_scenarios.py`, `scripts/test_tool_contract.py`, `tests/test_memory_center.py`, `tests/test_redaction.py`, `HANDOVER.md`, `docs/AUDIT.md` | 50/50 tests, 10/10 scenarios, tool contract 12/12 with 0 failures, production snapshot unchanged, clean Git at `84f3532` |
+| **3 — Maintainability / future enhancements** (not undertaken) | Dashboard source/build, semantic retrieval enhancement, unrelated features | — | Requires a new decision and approval; out of scope for this phase |
+| **4 — Publish / portable** (not undertaken) | Git init, private repo first, clean-room install test, optional live switch | Git commits `62ad82c`/`84f3532`; no remote | Requires explicit approval; no remote or publish |
 
 **Not in any phase without a new decision:** rewriting the retrieval algorithm, changing the ledger schema, migrating existing data, rotating credentials, or changing the enabled/disabled state.
 
@@ -91,7 +93,26 @@
 
 ---
 
-## 4. Decisions required from the user
+### 3.5 Phase 2 execution record — relocations and files
+
+**Relocations: none.** No file was moved into or out of the plugin. Phase 2 was in-place edits plus new files under `$HOME/.hermes/plugins/memory_center/`.
+
+New: `memory_center/importers.py`, `scripts/import_chatgpt_export.py`, `scripts/unify_obsidian_sessions.py`, `tests/test_importers.py`, `README.md`, `LICENSE`, `.gitignore`, `docs/DEPENDENCIES.md`, `docs/DEPLOYMENT.md`, `docs/AUDIT.md` (Phase 1 + remediation), `docs/CONSOLIDATION_PLAN.md` (this plan + execution record), and `HANDOVER.md` (plugin-level closure).
+
+Modified in place: `memory_center/config.py`, `memory_center/retriever.py`, `memory_center/_local_rag.py`, `memory_center/tools.py`, root `__init__.py`, `dashboard/plugin_api.py`, `plugin.yaml`, `scripts/validate_10_scenarios.py`, `scripts/test_tool_contract.py`, `tests/test_memory_center.py`, `tests/test_redaction.py`.
+
+External files left in place and not re-run: `/home/admin/scripts/import_chatgpt_sessions.py`, `/home/admin/scripts/batch_d_sessions.py`, `/home/admin/scripts/unify_obsidian_sessions.py`. The frozen staging backup and `/home/admin/.hermes/memory-center/PHASE2_BASELINE.txt` were not modified.
+
+### 4. Decisions adopted in Phase 2
+
+1. **License:** MIT, subject to upstream compatibility verification. `LICENSE` was added; no third-party code was vendored, and `local_rag`/models remain external.
+2. **Dashboard:** keep the compiled bundle; do not rebuild or redesign. Original source/build configuration was not located. No dashboard redesign was undertaken.
+3. **`history_search`:** expose it as a controlled, explicitly invoked, config-gated, read-only, snippet-only, bounded plugin tool. Automatic retrieval never calls it.
+4. **Validator:** synthetic fixtures by default. Private transcripts are not required for public tests; the real transcript was not re-imported or re-indexed.
+5. **Vendor `local_rag`?** No — keep it external at v1.6.0, documented with required APIs and observed custom modifications.
+6. **Git:** local Git initialized after sanitization; commits `62ad82c` and `84f3532`; clean tree; no remote. No push/publish.
+
+## 5. Verification gates (actual results)
 
 1. **License:** Apache-2.0, MIT, or all-rights-reserved/proprietary. This determines the `LICENSE` file and any plugin metadata. (Recommendation: Apache-2.0 if this will be shared; MIT if it is a small internal tool.)
 2. **Dashboard:** rebuild from source (Phase 3) or keep the compiled bundle and document it as generated. (Recommendation: source + build, because a compiled bundle cannot be reviewed or maintained.)

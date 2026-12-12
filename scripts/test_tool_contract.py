@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
-HERMES_AGENT = HERMES_HOME / "hermes-agent"
+HERMES_AGENT = Path(os.environ.get("MEMORY_CENTER_HERMES_AGENT") or (HERMES_HOME / "hermes-agent"))
 PLUGIN_SRC = Path(__file__).resolve().parents[1]
 EXPECTED_TOOLS = [
     "vault_search",

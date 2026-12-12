@@ -30,8 +30,17 @@ from memory_center.redaction import scrub  # noqa: E402
 router = APIRouter()
 
 ROOT = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")).expanduser()
-LEDGER = ROOT / "memory-center" / "ledger.sqlite3"
-STATE_DB = ROOT / "state.db"
+STATE_DB_FALLBACK = ROOT / "state.db"
+
+
+def _ledger_path() -> Path:
+    return Path(_cfg().ledger_path).expanduser()
+
+
+def _state_path() -> Path:
+    cfg = _cfg()
+    raw = getattr(cfg, "state_db", "") or ""
+    return Path(raw).expanduser() if raw else STATE_DB_FALLBACK
 
 
 def _vault_root() -> Path:
@@ -60,9 +69,28 @@ def _host_enabled() -> list[str] | None:
         return None
 
 
+def _plugin_settings() -> dict[str, Any]:
+    """Read the Memory Center block from the host Hermes config.
+
+    The dashboard must honor the same settings as the tools, including custom
+    vault/runtime paths. When the host config is unavailable (standalone test),
+    fall back to defaults and the MEMORY_CENTER_* environment overrides.
+    """
+    try:
+        from hermes_cli.config import cfg_get, load_config_readonly
+
+        host_cfg = load_config_readonly() or {}
+        settings = cfg_get(
+            host_cfg, "plugins", "entries", "memory_center", "settings"
+        )
+        return settings if isinstance(settings, dict) else {}
+    except Exception:
+        return {}
+
+
 def _cfg() -> Config:
     try:
-        cfg = load_config()
+        cfg = load_config(_plugin_settings())
     except Exception:
         cfg = Config()
     # The plugin host owns enable/disable. The dashboard API loads its own
@@ -118,7 +146,7 @@ def _memory_notes(limit: int) -> list[dict[str, Any]]:
 
 
 def _ledger_counts() -> dict[str, Any]:
-    con = _ro(LEDGER)
+    con = _ro(_ledger_path())
     if con is None:
         return {"present": False}
     try:
@@ -132,7 +160,7 @@ def _ledger_counts() -> dict[str, Any]:
 
 
 def _state_counts() -> dict[str, Any]:
-    con = _ro(STATE_DB)
+    con = _ro(_state_path())
     if con is None:
         return {"present": False}
     try:
@@ -185,8 +213,8 @@ def _health() -> dict[str, Any]:
         "disk": disk,
         "checks": {
             "vault": _vault_root().is_dir(),
-            "state_db": STATE_DB.exists(),
-            "ledger": LEDGER.exists(),
+            "state_db": _state_path().exists(),
+            "ledger": _ledger_path().exists(),
             "plugin_files": (Path(__file__).resolve().parents[1] / "plugin.yaml").exists(),
         },
     }

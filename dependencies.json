@@ -1,0 +1,250 @@
+{
+  "schema": 1,
+  "plugin": "memory_center",
+  "version": "0.1.0",
+  "compatibility": {
+    "effective_python": ">=3.11",
+    "plugin_core_python": ">=3.10",
+    "note": "Memory Center core targets 3.10+, but local_rag 1.6.0 requires 3.11+, so an installation that indexes or searches locally RAG must use 3.11+.",
+    "platforms": [
+      "linux-arm64 (Raspberry Pi OS / 64-bit Pi OS)",
+      "linux-x86_64 (Ubuntu and other distributions)",
+      "linux-x86_64 under WSL2 (Ubuntu)"
+    ],
+    "architecture_specific_binaries": false,
+    "embedding_models_distributed": false
+  },
+  "core": [
+    {
+      "name": "Python standard library",
+      "required": true,
+      "distributed": true,
+      "license": "PSF-2.0 (interpreter license)",
+      "version": ">=3.10 for Memory Center core; >=3.11 effective with local_rag 1.6.0",
+      "modules": [
+        "sqlite3",
+        "pathlib",
+        "json",
+        "hashlib",
+        "threading",
+        "subprocess",
+        "tempfile",
+        "shutil",
+        "fnmatch",
+        "re"
+      ],
+      "notes": "No third-party package is required for the core tools, ledger, projects, vault search, or tests."
+    },
+    {
+      "name": "SQLite with FTS5",
+      "required": true,
+      "distributed": true,
+      "license": "Public domain",
+      "version": "bundled with the Python runtime or OS",
+      "check": "python3 -c 'import sqlite3; print(sqlite3.sqlite_version); print(\"ENABLE_FTS5\" in __import__(\"sqlite3\").connect(\":memory:\").execute(\"PRAGMA compile_options\").fetchall())'",
+      "notes": "FTS5 is required by the ledger/vault indexes and local_rag. check_env.py verifies the compile option."
+    },
+    {
+      "name": "Hermes core",
+      "required": true,
+      "distributed": false,
+      "license": "Host-provided; see the Hermes installation license",
+      "version": "host-provided",
+      "apis": [
+        "hermes_cli.plugins.PluginManager",
+        "PluginContext.register_tool / register_hook / register_system_prompt_section",
+        "tool registry dispatch with JSON string results",
+        "Hermes config loading and plugin settings"
+      ],
+      "notes": "The plugin does not modify Hermes core. The dashboard reuses the host config reader for its settings."
+    }
+  ],
+  "external_dependencies": [
+    {
+      "name": "hermes-local-rag (local_rag)",
+      "import": "local_rag.store.MemoryStore, local_rag.service.LocalRagService, local_rag.embedder.LiteRTEmbeddingGemma",
+      "version": "1.6.0",
+      "required": true,
+      "required_for": "background indexing, semantic retrieval through local_rag, and the optional daemon",
+      "distributed": false,
+      "vendored": false,
+      "license": "MIT",
+      "license_file": "upstream repository LICENSE (Copyright (c) 2026 condr-at)",
+      "provenance": "https://github.com/condr-at/hermes-local-rag",
+      "install": "Install upstream 1.6.0 as a Hermes plugin or make the plugin directory importable; set MEMORY_CENTER_LOCAL_RAG_PLUGIN to the plugin directory if it is not in the default plugin path.",
+      "override_env": "MEMORY_CENTER_LOCAL_RAG_PLUGIN",
+      "check": "check_env.py --local-rag PATH; verifies plugin.yaml version 1.6.0, required modules, and custom-modification markers",
+      "transitives": [
+        {"name": "numpy", "version": ">=2.0,<3"},
+        {"name": "tokenizers", "version": ">=0.22,<1"},
+        {"name": "Pillow", "version": ">=11,<13"},
+        {"name": "onnxruntime", "version": ">=1.20,<2"},
+        {"name": "ai-edge-litert", "version": ">=2.1,<3; Linux/macOS", "platform_condition": "Linux or Darwin"},
+        {"name": "huggingface-hub", "version": ">=0.34,<2"},
+        {"name": "jsonschema", "version": ">=4,<5"}
+      ],
+      "notes": "Do not vendor local_rag. Do not install its dependencies inside Memory Center; the host/Hermes environment or the operator provides them. Memory Center loads the classes from the configured plugin directory."
+    },
+    {
+      "name": "EmbeddingGemma TFLite assets",
+      "import": "local_rag.embedder.default_model_dir()/default_model_path()",
+      "version": "EmbeddingGemma 300M, seq512 mixed-precision (default asset set)",
+      "required": false,
+      "required_for": "semantic embeddings and local_rag indexing/retrieval",
+      "distributed": false,
+      "vendored": false,
+      "license": "See the model asset terms; Google EmbeddingGemma",
+      "provenance": "External model asset, normally under HERMES_HOME/models/embeddinggemma-litert",
+      "override_env": "HERMES_EMBEDDINGGEMMA_DIR",
+      "check": "check_env.py reports model directory and default .tflite/tokenizer presence; missing assets are a warning for lexical-only use and a failure for indexing",
+      "notes": "Memory Center does not download, ship, or select architecture-specific model binaries. The default asset set is architecture-independent TFLite; platform variants may be present but are not required by Memory Center."
+    },
+    {
+      "name": "PyYAML",
+      "required": false,
+      "required_for": "init_runtime.py --config and standalone config YAML tooling",
+      "distributed": false,
+      "license": "MIT",
+      "version": ">=6,<7 (recommended)",
+      "check": "python3 -c 'import yaml; print(yaml.__version__)'",
+      "notes": "The Hermes host and the test environment provide PyYAML. Memory Center core does not import PyYAML; init_runtime requires it only when --config is used."
+    },
+    {
+      "name": "FastAPI (dashboard)",
+      "required": false,
+      "required_for": "dashboard/plugin_api.py when the dashboard is enabled",
+      "distributed": false,
+      "license": "MIT",
+      "version": "host-provided; upstream dev range >=0.116,<1",
+      "check": "python3 -c 'import fastapi; print(fastapi.__version__)'",
+      "notes": "The dashboard router is read-only. Hermes' existing environment normally provides FastAPI. Memory Center does not install it."
+    },
+    {
+      "name": "httpx / Starlette TestClient (dashboard test only)",
+      "required": false,
+      "required_for": "clean-install dashboard HTTP checks",
+      "distributed": false,
+      "license": "httpx: BSD-3-Clause; Starlette: BSD-3-Clause",
+      "version": "test-only",
+      "check": "python3 -c 'import httpx, starlette; print(httpx.__version__, starlette.__version__)'",
+      "notes": "Used only by scripts/test_clean_install.py to exercise the dashboard router over HTTP. Not a runtime dependency."
+    },
+    {
+      "name": "uvicorn (optional server)",
+      "required": false,
+      "required_for": "serving the dashboard outside the Hermes host",
+      "distributed": false,
+      "license": "BSD-3-Clause",
+      "version": "optional",
+      "check": "python3 -c 'import uvicorn; print(uvicorn.__version__)'",
+      "notes": "The Hermes host owns the dashboard server. Memory Center ships the router, not a server process."
+    }
+  ],
+  "local_rag_modifications": {
+    "source": "Live dependency (see docs/DEPENDENCIES.md) is upstream 1.6.0 plus local patches. It is not the clean-install dependency.",
+    "clean_install_dependency": "Upstream hermes-local-rag v1.6.0, unmodified.",
+    "items": [
+      {
+        "id": "LR-1",
+        "file": "store.py",
+        "change": "MemoryStore default semantic_threshold 0.30 -> 0.25",
+        "purpose": "Lower the semantic admission floor on a separate synthetic calibration split.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "No upstream config exposes this default. Memory Center does not read it for vault_search; its retrieval uses memory_center.retriever. A future MC setting could expose it, but none is needed.",
+        "risk": "Changes local_rag search recall/precision globally if any client searches. MC does not depend on it. Upgrading local_rag may reset the value.",
+        "decision": "Revert for a standard upstream install. Keep the MC adapter independent of the value."
+      },
+      {
+        "id": "LR-2",
+        "file": "store.py",
+        "change": "Add self.score_floor = 0.30; replace the hardcoded score >= 0.34 gate with score < self.score_floor; refactor the score expression",
+        "purpose": "Return more candidates by lowering the final score floor.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "No upstream config exposes the floor. The formula is otherwise the same weights as upstream.",
+        "risk": "More lower-relevance results and slightly more search work. MC retrieval is not routed through this gate.",
+        "decision": "Revert. If a product requirement needs a configurable floor, add it to Memory Center as an explicit setting rather than patching local_rag."
+      },
+      {
+        "id": "LR-3",
+        "file": "store.py",
+        "change": "Add MemoryStore.move_source(namespace, old_source, new_source, *, metadata_path=None)",
+        "purpose": "Re-point all chunks of a renamed source without re-embedding, and update metadata.path.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "Upstream 1.6.0 has no such method. Memory Center's indexer has a delete_then_index compatibility adapter when the method is absent, so renames remain correct; the custom method only avoids re-embedding.",
+        "risk": "Custom schema UPDATE path; if a future local_rag changes the method signature, the adapter must detect the failure and fall back. Current adapter catches AttributeError; extend to TypeError for signature changes.",
+        "decision": "Do not require it. Keep the adapter. A zero-reembed rename is an optimization, not a correctness requirement. No vendored patch."
+      },
+      {
+        "id": "LR-4",
+        "file": "store.py",
+        "change": "Relax _scope_predicate: project=None/'' means no project filter; session_id='' drops the session clause; scoped rows can then be returned without a session identity",
+        "purpose": "Keep legacy unscoped rows and avoid empty-identity filtering in the live daemon.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "MC writes rows with no scope/project/session metadata. Upstream's predicate already includes scope NULL/global rows when project/session are empty; it excludes explicitly scoped rows. No MC config can change this.",
+        "risk": "Privacy/security broadening: scoped project/session rows may be visible to a search with an empty session. This is the strongest reason to revert.",
+        "decision": "Revert. Keep upstream scope semantics. Add an explicit test that unscoped MC rows still index/search with upstream."
+      },
+      {
+        "id": "LR-5",
+        "file": "store.py",
+        "change": "Add DEBUG: print statements in the search loop and result summary",
+        "purpose": "Diagnostics for the live threshold/floor tuning.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "No. Debug output is not a configuration option.",
+        "risk": "stdout pollution in the daemon/tool path, per-row formatting cost, and accidental log leakage of IDs/scores (not text).",
+        "decision": "Remove with the revert. Use logging behind an explicit flag if diagnostics are required."
+      },
+      {
+        "id": "LR-6",
+        "file": "store.py",
+        "change": "Score expression parenthesization, SearchResult keyword arguments, and a duplicate unreachable continue after the threshold check",
+        "purpose": "Refactor; the duplicate continue is dead code.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "No behavioral requirement; the duplicate is a defect.",
+        "risk": "None functionally; dead code and confusion. If the duplicate was intended as a guard, it is unreachable.",
+        "decision": "Revert. Remove dead code."
+      },
+      {
+        "id": "LR-7",
+        "file": "inference.py",
+        "change": "Set PYTHONPATH to the parent plugins/ directory for the daemon subprocess launched with cwd=plugins/local_rag",
+        "purpose": "Make the local_rag package importable by the daemon in a plugin-directory layout.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "A clean install with upstream 1.6.0 and a normal plugin layout works (verified). The proper fix is a correct installation/launch environment, not a mutation inside inference.py.",
+        "risk": "Mutates the child environment and depends on the plugins/ parent layout; can mask an install/path problem.",
+        "decision": "Revert. If a nonstandard launch needs it, set PYTHONPATH at launch or install the package properly."
+      },
+      {
+        "id": "LR-8",
+        "file": "service.py",
+        "change": "Assign session_id = self.session_id and pass it; comment claims an empty string preserves legacy rows. The value passed is the same as upstream.",
+        "purpose": "Intended to preserve legacy unscoped rows, but the code is a no-op relative to upstream.",
+        "mc_requires": false,
+        "upstream_or_config_replaceable": "No. The behavior is identical to upstream; the comment is misleading.",
+        "risk": "None functionally; misleading maintenance signal. If the intent was to force '', that belongs with LR-4 and is not needed by MC.",
+        "decision": "Revert. Remove the misleading comment."
+      }
+    ],
+    "summary": "Eight logical changes across store.py, inference.py, and service.py. None is required by Memory Center. The only functional local_rag capability MC would like (move_source) has an in-plugin delete_then_index adapter, so the clean-install dependency is unmodified upstream v1.6.0. Recommended: run Memory Center against pristine upstream 1.6.0; keep the live customized dependency only if an operator deliberately wants the tuning/debug behavior, after backing it up."
+  },
+  "packaging_policy": [
+    "Do not vendor local_rag, the embedding model, or architecture-specific binaries.",
+    "Do not pip install dependencies during installation by default; check and report, and let the operator/Hermes environment provide them.",
+    "Installation and upgrade are idempotent, use configurable paths, back up before replacement, and never delete runtime data.",
+    "The plugin repository contains only source, tests, docs, and the compiled dashboard bundle; no models, databases, vault contents, or credentials.",
+    "Scripts support linux-arm64 and linux-x86_64, including Ubuntu under WSL2; they detect and report the platform rather than shipping platform binaries.",
+    "Clean-room tests use only Git-tracked files, declared external dependencies, a sanitized example/isolated config, and synthetic data.",
+    "The clean-room test uses a deterministic stub embedder for pipeline logic and optionally the real external model asset for a smoke test; the model is not distributed."
+  ],
+  "verification": {
+    "platforms_tested": [
+      "linux-arm64 (Raspberry Pi 4, Linux 6.12.75+rpt-rpi-v8, Python 3.14.9 standalone, Hermes 3.14 environment)"
+    ],
+    "platforms_not_tested": [
+      "linux-x86_64 native",
+      "WSL2 Ubuntu"
+    ],
+    "not_tested_note": "x86-64 and WSL2 are supported by path/architecture detection and pure-Python code, but no x86-64 execution is claimed. Treat them as theoretical until run on that target.",
+    "clean_room": "See docs/DEPENDENCIES.md and the scripts/test_clean_install.py report."
+  }
+}
