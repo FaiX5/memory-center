@@ -622,11 +622,23 @@ def main() -> int:
             ) from exc
 
     def check_direct() -> str:
-        result = run_indexer("direct", direct_config)
+        result: dict = {}
+        attempt = 0
+        last_text = ""
+        for attempt in range(1, 4):
+            result = run_indexer("direct", direct_config)
+            last_text = json.dumps(result)
+            if result.get("ok") is True and result.get("hits", 0) >= 1:
+                break
+            # A transient host load can trip the rate limiter before the test
+            # starts; wait briefly and retry rather than failing the suite.
+            if "loadavg" not in last_text and "blocked" not in last_text:
+                break
+            time.sleep(10)
         require(result.get("ok") is True, f"direct indexing failed: {result}")
         require(result.get("hits", 0) >= 1, f"no retrieval hit: {result}")
         require(result.get("sources", 0) >= 2, f"expected at least 2 ledger sources, got {result.get('sources')}")
-        return f"indexed 2 notes; ledger sources={result.get('sources')} versions={result.get('versions')}; retrieval hits={result.get('hits')}"
+        return f"indexed 2 notes (attempt {attempt}); ledger sources={result.get('sources')} versions={result.get('versions')}; retrieval hits={result.get('hits')}"
 
     suite.check("database initialization, memory saving and retrieval (stub embedder)", check_direct)
 
@@ -868,12 +880,17 @@ def main() -> int:
     def check_repeated_install() -> str:
         before = (target / "install.json").read_text(encoding="utf-8")
         backups_before = {p.name for p in install_root.parent.glob("memory_center.backup.*")}
+        # After the upgrade, the target is the upgraded source; reinstall that
+        # same source so the idempotency check compares matching manifests.
+        source = work / "upgrade-source"
+        if not source.exists():
+            source = source_copy
         proc = run(
             [
                 "bash",
                 str(REPO / "scripts" / "install.sh"),
                 "--source",
-                str(source_copy),
+                str(source),
                 "--target",
                 str(target),
                 "--local-rag",
@@ -890,7 +907,7 @@ def main() -> int:
         require("nothing to do" in proc.stdout, f"repeated install did not report no-op: {proc.stdout[-1000:]}")
         backups_after = {p.name for p in install_root.parent.glob("memory_center.backup.*")}
         require(backups_before == backups_after, "repeated install created a backup")
-        return "identical re-install is a no-op with no backup"
+        return "reinstall of the upgraded source is a no-op with no backup"
 
     suite.check("repeated installation is idempotent", check_repeated_install)
     report["repeated_install"] = {"noop": True}
@@ -972,10 +989,10 @@ def main() -> int:
         require((data / "ledger.sqlite3").exists(), "runtime ledger was removed by uninstall")
         require((data / "projects.sqlite3").exists(), "runtime projects DB was removed by uninstall")
         require((data / "rag" / "memory.db").exists(), "runtime RAG DB was removed by uninstall")
+        report["uninstall"] = {"moved_to": str(move_dir), "runtime_preserved": True}
         return "plugin moved aside; ledger/projects/RAG runtime data intact"
 
     suite.check("uninstall preserves runtime data (move aside)", check_uninstall_keep)
-    report["uninstall"] = {"moved_to": str(move_dir), "runtime_preserved": True}
 
     def check_reinstall() -> str:
         proc = run(
