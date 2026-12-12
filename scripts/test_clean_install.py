@@ -228,8 +228,9 @@ class StubEmbedder:
         return self._embed(text)
 
     def embed_document(self, text: str, title: str | None = None, **kwargs) -> list[float]:
-        payload = f"{title} {text}" if title else text
-        return self._embed(payload)
+        # Ignore the title: the clean-room stub embeds the document text only,
+        # so retrieval matches the query text deterministically.
+        return self._embed(text)
 
 
 def main() -> int:
