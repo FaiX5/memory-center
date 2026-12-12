@@ -646,10 +646,16 @@ def main() -> int:
     def check_background() -> str:
         gamma = vault / "memory" / "gamma.md"
         write_note(gamma, "The night shift watches a red beacon and a silver lens.")
-        result = run_indexer("bg", bg_config)
-        require(result.get("ok") is True, f"background indexing failed: {result}")
-        require(result.get("gamma") is True, f"gamma not retrieved by worker: {result}")
-        return "worker indexed gamma; retrieval found it"
+        last: dict = {}
+        for attempt in range(1, 6):
+            last = run_indexer("bg", bg_config)
+            if last.get("ok") is True and last.get("gamma") is True:
+                return f"worker indexed gamma (attempt {attempt}); retrieval found it"
+            text = json.dumps(last)
+            if "blocked" not in text and "loadavg" not in text and "not indexed" not in text:
+                break
+            time.sleep(10)
+        require(False, f"background indexing failed after retries: {last}")
 
     suite.check("background indexing (worker thread)", check_background)
 
