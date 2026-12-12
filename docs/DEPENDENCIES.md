@@ -98,9 +98,32 @@ See [`scripts/test_clean_install.py`](scripts/test_clean_install.py). The clean-
 
 It verifies plugin discovery/registration, all 12 tool contracts, database initialization, memory save/retrieval, background indexing, ChatGPT/DeepSeek importer dry runs, dashboard availability, install/upgrade/repeated-install safety, and uninstall/keep-data behavior. It uses a deterministic stub embedder for pipeline logic and, when a model directory is supplied, a real EmbeddingGemma smoke test. Results are reported as tested/untested per platform.
 
-**Current result:** clean-room run pending at this checkpoint — the harness
-must be executed from a clean Git checkout with upstream `local_rag` 1.6.0
-before any PASS is claimed. See the verification block below after the final run.
+**Current result:** PASS (13 passed, 0 failed, 1 skipped) — clean-room run
+on 2026-12-13 from a clean Git checkout (`/tmp/mc-clean-src`, commit
+`f47626b`) with pristine upstream `local_rag` 1.6.0, Python 3.14.9 (ARM64),
+and the deterministic stub embedder; the real EmbeddingGemma smoke test was
+skipped by explicit `--skip-real-model`. Harness: `scripts/test_clean_install.py`
+with `--work /tmp/mc_clean_room_phase3j --force --local-rag
+/tmp/upstream-lr160/local_rag --hermes-agent $HOME/.hermes/hermes-agent
+--python <arm64 Python 3.14.9> --skip-real-model`; report
+`/tmp/mc_clean_room_phase3j/clean-report.json`, log `/tmp/mc_clean_run_j.log`.
+The harness covers install from a Git archive, runtime initialization, all 12
+tool contracts through the real plugin loader, DB initialization and retrieval,
+background worker indexing, ChatGPT/DeepSeek importer dry runs, upgrade with
+selective deletion and user-data preservation, runtime-data/retrieval
+preservation after upgrade, idempotent repeated install, dashboard
+health/overview/projects, uninstall with data kept, reinstall with data kept,
+and 12/12 tool contracts after reinstall. The stub embedder is deterministic
+(token hash, L2-normalized) so retrieval results are reproducible; the real
+model smoke test remains optional and is not claimed.
+
+The harness was hardened during Phase 3: it loads the nested
+`plugins.entries.memory_center.settings` before indexing, parses JSON output
+from the whole stdout/last line, matches the upgraded source for reinstall
+checks, walks the upgrade backup directory when carrying unknown files, and
+pins the dashboard smoke to the clean-room runtime paths with environment
+overrides. Direct-mode indexing is retrieval-only in this harness; the
+background worker and the upgrade-data check are the ledger-saving paths.
 
 ## 6. Unresolved issues / limitations
 

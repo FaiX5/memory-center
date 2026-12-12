@@ -1,4 +1,4 @@
-# HANDOVER — Memory Center (Phase 2 complete, 2026-12-12)
+# HANDOVER — Memory Center (Phase 3 complete, 2026-12-13)
 
 **Status:** Phase 2 implementation, portable paths, synthetic fixtures, bounded
 `history_search`, packaging, regression, and local Git are complete and validated.
@@ -142,7 +142,9 @@ External scripts left in place, not moved or re-run:
    isolated `--target /tmp/mc_py_deps` and used via `PYTHONPATH`; that is a
    test-environment detail, not a runtime dependency change.
 
-## 5. Phase 2 closure and next action
+## 5. Phase 2 closure (historical)
+
+Historical. Superseded by section 8 for current status.
 
 Phase 2 is closed. The remaining 2E gate has been satisfied: full suite 50/50,
 validator 10/10, tool contract 12/12 with 0 failures, production snapshot
@@ -205,3 +207,54 @@ approval. Do not print tokens or private transcript contents.
 Scope freeze: no semantic retrieval enhancements, dashboard redesign, or other
 unrelated feature development. The dashboard bundle remains compiled output;
 its original source/build configuration was not located and was not reconstructed.
+
+## 8. Phase 3 closure and current state
+
+Phase 3 is complete. The code was validated by a clean-room run from a clean
+Git checkout (`/tmp/mc-clean-src`, commit `f47626b`) with pristine upstream
+`local_rag` 1.6.0, Python 3.14.9 ARM64, and the deterministic stub embedder:
+**13 passed, 0 failed, 1 skipped** (real EmbeddingGemma smoke test skipped by
+explicit `--skip-real-model`). Report `/tmp/mc_clean_room_phase3j/clean-report.json`;
+log `/tmp/mc_clean_run_j.log`.
+
+Phase 3 delivered (single plugin repo, no unrelated architecture changes):
+
+- Clean-room harness (`scripts/test_clean_install.py`): archive install,
+  runtime initialization, 12/12 tool contracts through the real plugin loader,
+  DB initialization and retrieval, background worker indexing, ChatGPT/DeepSeek
+  importer dry runs, upgrade with selective deletion and user-data preservation,
+  runtime-data/retrieval preservation after upgrade, idempotent repeated
+  install, dashboard health/overview/projects, uninstall with data kept,
+  reinstall with data kept, and 12/12 contracts after reinstall.
+- Upgrade preservation: the "Carry forward unknown" block (with a backup-directory
+  walk) keeps user files across upgrades; stale files from the old manifest are
+  pruned from the new one; the backup remains available for code-only rollback.
+- Portability: env-overridable live paths, `$HOME` paths in docs, sanitized
+  `dependencies.json`, and no hard-coded `/home/admin` in operational paths.
+- Documentation: clean-room PASS, backup/restore, and code-only rollback
+  (Phase 3) sections in `docs/DEPENDENCIES.md`; this handover.
+
+Validation matrix (all clean-room): install/upgrade/uninstall; 12/12 tool
+contracts; direct retrieval; background indexing/save; importer dry runs;
+upgrade data; repeated install; dashboard; uninstall/reinstall; contracts after
+reinstall. Real-model smoke is optional and was not run; x86_64/WSL2 remain
+theoretical.
+
+Rollback is code-only:
+`bash <current plugin>/scripts/upgrade.sh --target <target> --rollback <backup>`
+restores code and `install.json` from `<target>/memory_center.backup.<timestamp>`
+and leaves runtime data untouched, so memories/conversations created after the
+backup remain. If the backup is unavailable, use the operator's verified recovery
+backup; do not restore the pre-refactor backup blindly and do not rebuild runtime
+data. Full procedure: `docs/DEPENDENCIES.md` ("Backup and restore" and
+"Code-only rollback (Phase 3)").
+
+Constraints honored: no production data writes; no gateway restart; no restore of
+the pre-refactor backup; no migration/deletion/overwrite of production data;
+single repo; isolated environments for install/regression; incremental Git
+checkpoints. No remote is configured and nothing was published/pushed.
+
+Git: code validated at `f47626b`. This closure commit is docs-only; the harness
+re-run on it is the final verification step (expected 13/13/0/1). If a later
+change is required, make a new incremental commit and re-run the clean-room
+harness rather than reverting completed work.
