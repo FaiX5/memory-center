@@ -825,6 +825,13 @@ def main() -> int:
         require(old_file.exists(), "upgrade fixture file docs/DEPLOYMENT.md missing")
         old_file.unlink()
         (target / "user-notes.txt").write_text("user data inside the plugin directory\n", encoding="utf-8")
+        print(
+            "DEBUG upgrade:",
+            f"script={REPO / 'scripts' / 'upgrade.sh'}",
+            f"fix={'Carry forward' in (REPO / 'scripts' / 'upgrade.sh').read_text(encoding='utf-8')}",
+            f"notes_before={(target / 'user-notes.txt').exists()}",
+            f"manifest_notes={'user-notes' in (target / 'MANIFEST.sha256').read_text(encoding='utf-8')}",
+        )
         proc = run(
             [
                 "bash",
@@ -841,6 +848,12 @@ def main() -> int:
                 str(install_config),
             ],
             timeout=300,
+        )
+        print(
+            "DEBUG upgrade after:",
+            f"probe={(target / 'UPGRADE_PROBE.txt').exists()}",
+            f"docs={'DEPLOYMENT.md' in (target / 'docs').iterdir() if (target / 'docs').exists() else False}",
+            f"notes={(target / 'user-notes.txt').exists()}",
         )
         require((target / "UPGRADE_PROBE.txt").exists(), "upgrade did not install the new file")
         require(not (target / "docs" / "DEPLOYMENT.md").exists(), "upgrade did not remove the obsolete file")

@@ -284,8 +284,11 @@ def files_in(manifest: pathlib.Path) -> set[str]:
             out.add(parts[1].lstrip("./"))
     return out
 
+def files_under(root: pathlib.Path) -> set[str]:
+    return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() or p.is_symlink()}
+
 old = files_in(old_manifest)
-for rel in sorted(files_in(backup) - old):
+for rel in sorted(files_under(backup) - old):
     if rel in ("install.json", "MANIFEST.sha256"):
         continue
     src = backup / rel
