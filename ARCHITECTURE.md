@@ -1,0 +1,212 @@
+# Memory Center — Architecture
+
+**Version:** 0.1.0-20261213
+**Repository:** `/home/admin/.hermes/plugins/memory_center/`
+**Status:** Phase 5 verification complete (2026-12-13). This document describes the
+current single-repo implementation. It is not a design proposal and adds no features.
+
+## 1. Purpose and scope
+
+Memory Center is a Hermes plugin that gives an assistant durable, retrievable
+memory backed by an Obsidian vault, a SQLite ledger, and a local RAG index. It
+provides memory tools for the assistant, a dashboard API, import/export helpers,
+and packaging/upgrade scripts.
+
+In scope: note storage, versioning, retrieval, indexing, project tracking, native
+memory sync, importers, dashboard read APIs, and deployment/rollback mechanics.
+
+Out of scope (current): synchronization between installations, semantic retrieval
+enhancements, dashboard redesign, new features, and any automatic production
+migration. `docs/SYNC_REQUIREMENTS.md` is a requirements-only list; nothing
+implements it.
+
+## 2. Components
+
+```
+Hermes tool/registry
+  └─ memory_center/__init__.py        plugin manifest, tool/hook registration
+     ├─ config.py                     path resolution, defaults, env overrides
+     ├─ tools.py                      memory_write/update/delete/get, vault_search,
+     │                               history_search, project_* handlers
+     ├─ vault.py                      note read/write, frontmatter, content hash,
+     │                               version snapshots, type allow-list
+     ├─ ledger.py                     sources, versions, events, projects/audit
+     ├─ retriever.py                  lexical-first retrieval, optional dense path
+     ├─ indexer.py                    queue, worker, retry, manifest, per-note indexing
+     ├─ _local_rag.py                 adapter to external local_rag plugin
+     ├─ importers.py                  ChatGPT/DeepSeek/vault-note conversion
+     ├─ native_sync.py                MEMORY.md/USER.md mirror handling
+     └─ types.py                      SearchHit/SearchResult/data models
+
+External:
+  local_rag 1.6.0 (store, embedder, service) — not vendored
+  EmbeddingGemma model assets (optional, for real-model validation)
+  Obsidian vault ($HOME/AI/Obsidian) — storage, not a runtime dependency
+
+Dashboard:
+  dashboard/plugin_api.py             HTTP API (health/overview/search/memories/projects)
+  dashboard/dist/index.js             compiled SPA (source/build inputs not located)
+```
+
+Plugin registration goes through Hermes' plugin loader. Tool results must be JSON
+strings with an object root; the project tools use the adapter that normalizes
+handler return values.
+
+## 3. Data model and storage
+
+### 3.1 Vault notes
+
+Notes live under `<vault>/memory/*.md` (plus archive/notebook paths when enabled).
+Frontmatter includes at least: `id`, `type`, `title`, `status`, `project`,
+`created_at`, `updated_at`, `source`, `content_hash`, `confidence`, `trust`,
+`native`, `tags`, `retention`. Body is markdown after the closing frontmatter
+delimiter.
+
+- `id` is `mc_` + a SHA-256 prefix (typically 16 hex characters).
+- `content_hash` is `sha256` of the frontmatter-stripped body with CRLF
+  normalized and a single trailing newline (verified against existing data).
+- Status values: `active`, `superseded`, `archived`, `deleted`; current notes are
+  `active`. Superseded versions remain in `<versions>/<id>/<content_hash>.md`
+  and in ledger `versions`, but are excluded from current retrieval.
+- Updates write a new version snapshot, rewrite the current note with a new
+  `content_hash`/`updated_at`, and mark the prior version `superseded` in the
+  ledger. A no-op update returns `created: false` / `no_change`.
+
+### 3.2 Ledger
+
+`ledger.sqlite3` (path configurable, default under HERMES_HOME) holds:
+
+- `sources` — one row per memory/source: id, path, kind, trust, content hash,
+  bytes, timestamps.
+- `versions` — per-memory history: seq, action (`create`/`update`/`delete`),
+  status (`current`/`superseded`), content hash, bytes, snapshot text, reason.
+- `events` — audit log: action, actor, source/memory id, timestamps, detail.
+- `projects` / milestones / decisions / audit tables — project tracking.
+- An index manifest records queue/job state and processed refs.
+
+The ledger is the authoritative history and status source; the vault holds current
+notes and immutable snapshots; RAG holds indexed text and metadata.
+
+### 3.3 RAG / local_rag
+
+The external `local_rag` plugin provides the store, embedder, and service. Memory
+Center writes/reads through `_local_rag.py` and an indexer queue/worker. Rows
+carry `metadata_json` with `path`, `sha256`, `indexed_sha256`, `bytes`, `run_id`,
+`batch`, `redacted`, and `memory_id` (the stable note id). FTS mirrors the text
+for lexical search.
+
+Indexer config: queue + optional background worker, drain/scan intervals, batch
+size, retries, dimensions, file/file-count limits. `write.index_after_write`
+controls synchronous per-write indexing; when false, writes land in the queue and
+are indexed by the worker/scan.
+
+### 3.4 Projects
+
+`projects.sqlite3` stores projects, milestones, decisions, and audit rows. Tool
+handlers read/write them through the ledger/projects connection. Project tool
+registration uses the result-normalizing adapter (the earlier
+`TypeError`/contract issue is fixed).
+
+### 3.5 Native memory
+
+`native_sync.py` mirrors `MEMORY.md`/`USER.md` entries into vault notes with
+`source=native:MEMORY.md:<line>` (or USER.md) and `native=true`. Native mirrors
+may carry source hashes rather than body hashes; that is expected and not a
+retrieval defect.
+
+## 4. Retrieval and write flow
+
+### Retrieval
+
+1. Tool call (`vault_search`, `memory_get`, `history_search`, project tools).
+2. `vault_search` builds an FTS/BM25 query over the RAG index, filters by
+   namespace/status/excludes/archives, and returns `SearchHit` objects with
+   `path`, `score`, `mode`, `trust`, `snippet`, and `memory_id`.
+3. `memory_get` resolves a note id/path (or legacy id) from the vault/ledger and
+   returns current content/metadata. It does not read superseded snapshots.
+4. `history_search` queries Hermes session history (config-gated, read-only,
+   snippet-only, bounded) and is never called by automatic retrieval.
+
+Retrieval is lexical-first (BM25/TF-IDF + metadata). A dense EmbeddingGemma path
+exists as a scaffold but is not wired/enabled by default; the real-model validation
+used the available embedding path in an isolated run.
+
+### Write
+
+1. `memory_write` / `memory_update` validate type/body/title/hash.
+2. `vault.write_note` writes the current note (and a version snapshot on update).
+3. The ledger records/links the source, version, and events; updates supersede
+   the prior version.
+4. If `write.index_after_write` is true, the indexer enqueues and drains the note;
+   otherwise the background worker/scan indexes it. Indexing failures do not roll
+   back the note; they are queued/retried and reported separately.
+5. `memory_get` reads current vault content; `vault_search` reads indexed text.
+   A write that completes before indexing is visible by id but may be temporarily
+   absent from search until the index drains.
+
+### Known defect (open)
+
+`vault_search` sets `memory_id` to the RAG rowid (`str(row["id"])`) instead of
+the note id. `path` and `metadata_json.memory_id` are correct; `memory_get` on
+the rowid fails. See `/home/admin/.hermes/memory-center/DEFECTS.md` (MC-DEF-001).
+The verification harness documents the defect and the path-stem workaround; the
+plugin code is unchanged.
+
+## 5. Packaging, install, upgrade, rollback
+
+- Source package: `dist/memory-center-0.1.0-20261213.tar.gz` + `SHA256SUMS`,
+  built from Git-tracked files. It contains no runtime data, vault contents, or
+  credentials. The bundled `scripts/test_clean_install.py` predates harness fix
+  `17c65d7`; runtime code matches HEAD.
+- Clean-room harness (`scripts/test_clean_install.py`) installs from a fresh clone,
+  initializes runtime data, exercises 12/12 tool contracts, retrieval, indexing,
+  importer dry-runs, upgrade/data preservation, repeat install, dashboard, and
+  uninstall/reinstall. Expected: 13 passed / 0 failed / 1 skipped (stub embedder)
+  with `--skip-real-model`.
+- Upgrade preserves unknown user files, prunes stale manifest entries, and keeps
+  a code-only backup; runtime data is untouched.
+- Rollback is code-only via `scripts/upgrade.sh --target <target> --rollback
+  <backup>`; it restores code/`install.json` and leaves runtime data intact.
+  Use an operator-verified backup; do not restore the pre-refactor backup blindly.
+- Deployment/restart: the gateway may need an external restart to load new plugin
+  code. Restart from a separate shell outside the active gateway; never from
+  inside the active session. No restart was performed in Phase 5.
+
+## 6. Configuration and portability
+
+Paths are resolved through `HERMES_HOME`, `@hermes@`, `~`, and env overrides
+(`MEMORY_CENTER_VAULT`, `_LEDGER`, `_PROJECTS_DB`, `_RAG_DB`, `_NATIVE_MEMORY`,
+`_INDEX_MANIFEST`, and the local-rag plugin pointer). Defaults target the live
+Pi layout. Docs use `$HOME`; operational paths avoid hard-coded `/home/admin`
+outside historical prose/tests.
+
+## 7. Security and data handling
+
+- Redaction on write/read for secrets in tool results; credential tests use dummy
+  values.
+- The dashboard binds loopback only; the SPA may embed a per-start session token
+  (known exposure limitation; remediation pending).
+- Production data is opened read-only for verification; isolated copies are used
+  for write tests. No sync, publish, migration, or deletion is performed without
+  explicit approval.
+- Credentials are redacted in logs/reports (`[REDACTED]`); never print tokens.
+
+## 8. Phase 5 verification summary
+
+- 5A existing-data compatibility: 22/22 checks on an isolated snapshot; real
+  archive dry-runs (ChatGPT 600/597, DeepSeek 143/4302). Two integrity-metadata
+  WARNs (ledger/native source hashes lag current body; RAG hashes current) and
+  MC-DEF-001.
+- 5B functional regression: 14/14 on an isolated copy; write/update/versioning,
+  stale-hash rejection, superseded exclusion, retrieval, and production-ledger
+  isolation. 50/50 hermetic tests OK.
+- 5C deployment readiness: runtime package code matches HEAD; clean install passes;
+  dist harness copy is stale by one commit; live dashboard process predates
+  `plugin_api.py` and needs an operator restart (not performed).
+- 5D documentation: this file, `DEVELOPMENT.md`, updated `HANDOVER.md`, root
+  handover synchronization, and defect note.
+
+Remaining blockers/limitations: dashboard restart (operator, deferred); dist
+harness staleness (rebuild/revalidate before shipping); sync unimplemented;
+x86_64/WSL2 untested; real-model evidence preserved, not re-benchmarked;
+retrieval latency is high on the Pi.

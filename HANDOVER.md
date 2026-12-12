@@ -1,9 +1,11 @@
-# HANDOVER — Memory Center (Phase 3 complete, 2026-12-13)
+# HANDOVER — Memory Center (Phase 5 complete, 2026-12-13)
 
-**Status:** Phase 2 implementation, portable paths, synthetic fixtures, bounded
-`history_search`, packaging, regression, and local Git are complete and validated.
-No remote repository, publish, re-import/re-index, data relocation, or gateway
-restart was performed.
+**Status:** Phase 4 (real-model/cross-platform) and Phase 5 (5A existing-data
+compatibility, 5B functional regression, 5C deployment readiness, 5D
+documentation) are complete and checkpointed. 5A: 22/22 on an isolated snapshot;
+5B: 14/14 isolated; 50/50 hermetic tests; clean install passes. One open defect
+(MC-DEF-001, `vault_search` rowid `memory_id`), two integrity-metadata WARNs.
+No restart, deploy, publish, sync, or production write.
 
 **Scope freeze:** No semantic retrieval enhancements, dashboard redesign, or
 other unrelated feature development was undertaken. The dashboard bundle is
@@ -26,8 +28,9 @@ in this phase required a restart; this is the fallback command for the operator.
 **Live enablement:** runtime `plugins.entries.memory_center` is enabled with
 `auto_memory_ops: allow`; `plugin.yaml` defaults remain disabled-by-default.
 This is documented production drift, not a code defect.
-**Local Git:** commits `62ad82c` and `84f3532`; clean tree at `84f3532`; no
-remote configured.
+**Local Git:** commits include `17c65d7` (clean-install harness binary fix);
+code HEAD is `17c65d7`; this handover/docs update is committed separately. Clean
+tree; no remote configured.
 
 ---
 
@@ -331,3 +334,58 @@ user wants compatibility evidence; run a dedicated real-model load/repeatability
 benchmark if the user wants more than one isolated run; implement synchronization
 only as a separate change with backup/rollback and tests; publish only after a
 destination is named.
+
+## 10. Phase 5: verification, defect, readiness, documentation (2026-12-13)
+
+5A — existing-data compatibility (isolated snapshot `/tmp/mc_phase5a_snapshot`,
+read-only production backups; no production writes):
+- 22/22 checks pass: vault retrieval (Kestrelmoor, Arctic Phoenix current vs
+  superseded), native MEMORY.md mirror, 38 vault files/id match, statuses active
+  only, ledger 27 sources all present, RAG 838 memories/838 FTS, namespaces
+  (vault 824, default:local 14), projects 6/12/7/29, config paths/manifest,
+  history_search 5 messages, and the MC-DEF-001 defect/workaround checks.
+- Real archive dry-runs: ChatGPT 600 sessions/597 messages; DeepSeek
+  143/4302 via `load_sessions`.
+- WARNs (integrity metadata, not retrieval blockers): 2/27 ledger `content_hash`
+  values lag the current note body; 10/38 non-ledger native-mirror notes carry a
+  source hash instead of a body hash. RAG hashes and metadata are current.
+- Open defect: `vault_search` `memory_id` is the RAG rowid (e.g. `"94"`), so
+  `memory_get` on a hit fails; `path`/note id works. Documented in
+  `/home/admin/.hermes/memory-center/DEFECTS.md`; harness asserts the rowid and
+  the path-stem workaround.
+
+5B — functional regression (isolated `/tmp/mc_phase5b_work`; production ledger
+backed up before/after; writes confined to the copy): 14/14 pass — write creates
+note/source/RAG/retrieval; update rejects a stale hash, accepts the current one,
+creates v2, excludes the old body, and makes the new body retrievable;
+production ledger unchanged. Initial 0-RAG-row runs were harness config
+(`index_after_write` false, `MEMORY_CENTER_LOCAL_RAG_PLUGIN` unset), not plugin
+defects. Hermetic suite 50/50 OK (6.3 s).
+
+5C — deployment readiness:
+- Clean install from a fresh clone at `17c65d7` exits 0 (harness fixed for the
+  binary `dist` archive); 13/13/0/1 expected with stub embedder.
+- Dist tarball runtime code (`tools.py`, `config.py`, `plugin_api.py`,
+  `HANDOVER.md`) matches HEAD; its bundled `test_clean_install.py` is the
+  pre-fix copy. Tarball SHA-256 matches `dist/SHA256SUMS`/git blob.
+- Live dashboard PID 1428 predates `plugin_api.py` (`a0ff5da`/later); it serves
+  older code until an operator restart. Restart/deploy is not permitted in this
+  session.
+- Readiness: ready for isolated/verification use and for a controlled deployment
+  after operator restart/rebuild; not certified for unattended production rollout
+  because the harness is stale in the package and the live process is stale.
+
+5D — documentation:
+- New `ARCHITECTURE.md` (components, data model, flows, packaging, security,
+  Phase 5 status) and `DEVELOPMENT.md` (setup, tests/clean-room, importers,
+  packaging, restart constraints, troubleshooting, rules).
+- This handover updated to Phase 5; root `/home/admin/HANDOVER.md` synchronized
+  with a current-status block and its 2026-12-12 "11/11" line marked historical.
+- `/home/admin/.hermes/memory-center/CHECKPOINTS.md` and
+  `IMPLEMENTATION_PROGRESS.md` carry the Phase 5A/5B checkpoints plus 5C/5D.
+
+Blockers/limitations: dashboard restart (operator, deferred); dist harness
+staleness (rebuild/revalidate before shipping); sync unimplemented;
+x86_64/WSL2 untested; real-model evidence preserved, not re-benchmarked;
+retrieval latency remains high (6.7–8.4 s/query). No production writes, restart,
+deploy, publish, or sync.
