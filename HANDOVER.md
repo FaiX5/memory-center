@@ -291,7 +291,7 @@ Status:
 - **Clean-room:** phase4e at `0db00a5` passed 13/13/0/1 with the stub embedder
   (`--skip-real-model`); phase3j/phase3k also passed 13/0/1. The clean-room is
   pipeline/stub validation; the real-model run is separate.
-- **Audit:** 47 tracked files, no compiled/architecture-specific binaries;
+- **Audit:** 51 tracked files, no compiled/architecture-specific binaries;
   operational paths use config/`~`/env overrides; `/home/admin` appears only in
   historical docs, the test harness default `--hermes-agent` path, and prose;
   platform strings are limited to reporting/testing/`check_env.py`; dependencies
