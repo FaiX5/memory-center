@@ -70,19 +70,28 @@ def run(
     env: dict[str, str] | None = None,
     timeout: int = 180,
     check: bool = True,
-) -> subprocess.CompletedProcess[str]:
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    """Run a command.
+
+    ``text=False`` returns raw bytes, which is required for ``git archive``:
+    the tracked source package can contain a binary release tarball that is not
+    valid UTF-8 and must never be decoded as text.
+    """
     proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
         env=env,
-        text=True,
+        text=text,
         capture_output=True,
         timeout=timeout,
     )
     if check and proc.returncode != 0:
+        out = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else proc.stdout
+        err = proc.stderr.decode("utf-8", "replace") if isinstance(proc.stderr, bytes) else proc.stderr
         raise Failure(
             f"command failed ({proc.returncode}): {' '.join(cmd)}\n"
-            f"stdout:\n{proc.stdout[-4000:]}\nstderr:\n{proc.stderr[-4000:]}"
+            f"stdout:\n{out[-4000:]}\nstderr:\n{err[-4000:]}"
         )
     return proc
 
@@ -151,14 +160,17 @@ def extract_tracked(source: Path, dest: Path) -> str:
     commit = run(["git", "-C", str(source), "rev-parse", "HEAD"]).stdout.strip()
     require(bool(commit), "could not read HEAD")
     dest.mkdir(parents=True, exist_ok=True)
-    archive = run(["git", "-C", str(source), "archive", "--format=tar", "HEAD"], check=False)
+    # Binary, not text: the archive can contain a binary dist tarball, and
+    # decoding git archive output as UTF-8 fails mid-stream on such files.
+    archive = run(["git", "-C", str(source), "archive", "--format=tar", "HEAD"], check=False, text=False)
     require(archive.returncode == 0, "git archive failed")
+    import io
     import tarfile
 
     payload = archive.stdout
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
-    with tarfile.open(fileobj=__import__("io").BytesIO(payload), mode="r:") as tf:
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as tf:
         tf.extractall(dest)
     return commit
 
