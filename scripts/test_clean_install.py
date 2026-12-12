@@ -211,6 +211,8 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 
 class StubEmbedder:
     def __init__(self, dimensions: int = 768) -> None:
@@ -249,7 +251,7 @@ def main() -> int:
     from memory_center.indexer import Indexer
 
     MemoryStore, LiteRTEmbeddingGemma, LocalRagService = classes()
-    cfg = load_config(args.config)
+    cfg = load_config(yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {})
     cfg.indexer["worker_enabled"] = False
     dimensions = int(cfg.indexer["dimensions"])
     if args.mode == "real":
@@ -588,7 +590,9 @@ def main() -> int:
         try:
             return json.loads(proc.stdout.strip().splitlines()[-1])
         except Exception as exc:  # noqa: BLE001
-            raise Failure(f"{mode} output was not JSON: {proc.stdout[-1000:]} {proc.stderr[-1000:]}") from exc
+            raise Failure(
+                f"{mode} output was not JSON: stdout={proc.stdout[-1000:]!r} stderr={proc.stderr[-1000:]!r}"
+            ) from exc
 
     def check_direct() -> str:
         result = run_indexer("direct", direct_config)
@@ -659,6 +663,15 @@ def main() -> int:
         chat_out = import_root / "chat-out"
         env_chat = os.environ.copy()
         env_chat["PYTHONPATH"] = str(target) + os.pathsep + env_chat.get("PYTHONPATH", "")
+
+        def parse(proc, label: str) -> dict:
+            try:
+                return json.loads(proc.stdout.strip().splitlines()[-1])
+            except Exception as exc:  # noqa: BLE001
+                raise Failure(
+                    f"{label} output was not JSON: stdout={proc.stdout[-1000:]!r} stderr={proc.stderr[-1000:]!r}"
+                ) from exc
+
         proc = run(
             [
                 str(python),
@@ -671,7 +684,7 @@ def main() -> int:
             env=env_chat,
             timeout=120,
         )
-        chat = json.loads(proc.stdout.strip().splitlines()[-1])
+        chat = parse(proc, "ChatGPT importer")
         require(chat.get("dry_run") is True, f"ChatGPT importer did not dry run: {chat}")
         require(chat.get("sessions") == 1, f"ChatGPT sessions != 1: {chat}")
         require(chat.get("messages", 0) >= 1, f"ChatGPT messages != 1+: {chat}")
@@ -714,7 +727,7 @@ def main() -> int:
             env=env_chat,
             timeout=120,
         )
-        deep_result = json.loads(proc.stdout.strip().splitlines()[-1])
+        deep_result = parse(proc, "DeepSeek importer")
         require(deep_result.get("dry_run") is True, f"DeepSeek importer did not dry run: {deep_result}")
         require(deep_result.get("sessions") == 1, f"DeepSeek sessions != 1: {deep_result}")
         require(deep_result.get("messages") == 2, f"DeepSeek messages != 2: {deep_result}")
