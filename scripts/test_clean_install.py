@@ -150,7 +150,10 @@ def extract_tracked(source: Path, dest: Path) -> str:
     require(archive.returncode == 0, "git archive failed")
     import tarfile
 
-    with tarfile.open(fileobj=__import__("io").BytesIO(archive.stdout), mode="r:") as tf:
+    payload = archive.stdout
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    with tarfile.open(fileobj=__import__("io").BytesIO(payload), mode="r:") as tf:
         tf.extractall(dest)
     return commit
 
@@ -164,11 +167,13 @@ def resolve_local_rag(raw: str) -> Path:
 
 
 def local_rag_version(package: Path) -> str:
-    readme = package / "pyproject.toml"
-    if readme.exists():
+    for readme in (package / "pyproject.toml", package.parent / "pyproject.toml"):
+        if not readme.exists():
+            continue
         for line in readme.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.strip().startswith("version"):
-                return line.split("=", 1)[1].strip().strip('"')
+            stripped = line.strip()
+            if stripped.startswith("version") and "=" in stripped:
+                return stripped.split("=", 1)[1].strip().strip('"').strip("'")
     init = package / "__init__.py"
     if init.exists():
         for line in init.read_text(encoding="utf-8", errors="replace").splitlines():
