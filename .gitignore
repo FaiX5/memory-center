@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+.DS_Store
+
+# Runtime data and generated artifacts (never commit these)
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.lock
+localrag-*.json.bak
+localrag-*.json.lock
+scratch/
+work/
+
+# Local scratch and harness output
+.cache/

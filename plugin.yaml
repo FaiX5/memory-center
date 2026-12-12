@@ -1,0 +1,19 @@
+name: memory_center
+version: 0.1.0
+description: "Memory Center: lifecycle ledger, memory tools and bounded deterministic hooks. Disabled by default; enable with enabled: true."
+hooks:
+  - pre_llm_call
+  - post_tool_call
+provides_tools:
+  - vault_search
+  - memory_write
+  - memory_update
+  - memory_propose
+  - memory_get
+  - history_search
+  - project_create
+  - project_update
+  - project_milestone
+  - project_decision
+  - project_get
+  - project_list

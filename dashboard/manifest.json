@@ -1,0 +1,14 @@
+{
+  "name": "memory_center",
+  "label": "Memory Center",
+  "description": "Structured memory vault, lifecycle ledger, hooks and read-only dashboard",
+  "icon": "Brain",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/memory-center",
+    "position": "after:memory"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

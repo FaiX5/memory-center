@@ -1,0 +1,247 @@
+"""Configuration for the memory_center plugin.
+
+Defaults are inert: the plugin does nothing until an operator enables it in
+config.yaml (plugins.entries.memory_center) and sets enabled: true.
+No credential or secret value is ever read, logged or returned here.
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+# Central path resolution. Paths may be set with "~", absolute paths, or the
+# "@hermes@" token (expanded against HERMES_HOME). Environment variables win
+# over config.yaml and are documented per key:
+#   MEMORY_CENTER_VAULT, MEMORY_CENTER_LEDGER, MEMORY_CENTER_PROJECTS_DB,
+#   MEMORY_CENTER_RAG_DB, MEMORY_CENTER_NATIVE_MEMORY,
+#   MEMORY_CENTER_INDEX_MANIFEST
+HERMES_HOME_DEFAULT = "~/.hermes"
+
+
+def _hermes_home() -> str:
+    return os.path.expanduser(os.environ.get("HERMES_HOME", HERMES_HOME_DEFAULT))
+
+
+def _expand_path(value: str) -> str:
+    text = str(value)
+    if text.startswith("@hermes@"):
+        text = _hermes_home() + text[len("@hermes@"):]
+    return os.path.expanduser(text)
+
+
+# Port defaults: vault is a user directory, ledger/databases live under HERMES_HOME.
+# Production paths are preserved because HERMES_HOME resolves to the same
+# directory as before and the vault default is the same Obsidian folder.
+DEFAULTS: dict[str, Any] = {
+    "enabled": False,
+    "vault_root": "~/AI/Obsidian",
+    "memory_dir": "memory",
+    "ledger_path": "@hermes@/memory-center/ledger.sqlite3",
+    "versions_dir": "_memory_center/versions",
+    "local_rag_db": "@hermes@/local-rag/memory.db",
+    "namespace": "vault",
+    "projects_db": "@hermes@/memory-center/projects.sqlite3",
+    "performance": {
+        "auto_memory_ops": "off",
+        "index_archives": False,
+        "include_notebook": False,
+        "include_proposed": False,
+        "max_file_mb": 50,
+        "max_chars": 200000,
+        "max_files_per_job": 2000,
+        "embedding_batch": 32,
+        "model_memory_mb": 1536,
+        "index_memory_mb": 1024,
+        "max_memory_pct": 75,
+        "max_loadavg": 1.5,
+        "max_threads": 2,
+        "pause_on_high_load": True,
+        "exclude_globs": [
+            "**/.git/**",
+            "**/node_modules/**",
+            "**/archive/**",
+            "**/_backup_stubs/**",
+            "**/_memory_center/**",
+            "**/quarantine/**",
+        ],
+    },
+    "pre_llm": {
+        "enabled": True,
+        "max_results": 3,
+        "max_chars": 4800,
+        "include_archives": False,
+        "include_notebook": False,
+        "use_embeddings": False,
+        "native_sync_budget_s": 1.0,
+        "exclude_globs": [
+            "**/Sessions/**",
+            "**/_backup_stubs/**",
+            "**/_memory_center/**",
+            "**/quarantine/**",
+            "**/.obsidian/**",
+            "**/request_dump*",
+        ],
+    },
+    "write": {
+        "index_after_write": False,
+        "allow_update": True,
+        "allow_delete": False,
+    },
+    "native_memory_dir": "@hermes@/memories",
+    "native_sync": {
+        "enabled": True,
+        "max_entries": 200,
+    },
+    "indexer": {
+        "manifest_path": "@hermes@/memory-center/localrag-vault-index.json",
+        "queue_enabled": True,
+        "worker_enabled": True,
+        "drain_interval_seconds": 30,
+        "scan_interval_seconds": 300,
+        "max_queue_per_drain": 50,
+        "max_files_per_job": 200,
+        "max_retries": 5,
+        "batch_size": 8,
+        "move_on_rename": True,
+        "delete_missing": True,
+        "allow_proposed": False,
+        "max_file_mb": 5,
+        "dimensions": 512,
+        "exclude_globs": [
+            "**/Sessions/**",
+            "**/_backup_stubs/**",
+            "**/_memory_center/**",
+            "**/quarantine/**",
+            "**/.obsidian/**",
+            "**/transcripts/**",
+            "**/stubs/**",
+        ],
+    },
+    "history_search": {
+        "enabled": True,
+        "max_results": 10,
+        "max_chars_per_result": 1200,
+        "include_transcripts": True,
+    },
+}
+
+
+_ENV_PATH_OVERRIDES = {
+    "vault_root": "MEMORY_CENTER_VAULT",
+    "ledger_path": "MEMORY_CENTER_LEDGER",
+    "projects_db": "MEMORY_CENTER_PROJECTS_DB",
+    "local_rag_db": "MEMORY_CENTER_RAG_DB",
+    "native_memory_dir": "MEMORY_CENTER_NATIVE_MEMORY",
+}
+
+
+def _env_overrides() -> dict:
+    """Environment overrides for paths; never secrets."""
+    out: dict[str, Any] = {}
+    for attr, variable in _ENV_PATH_OVERRIDES.items():
+        value = os.environ.get(variable)
+        if value:
+            out[attr] = value
+    return out
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def load_config(config: dict | None = None) -> "Config":
+    """Merge operator settings over defaults.
+
+    ``config`` is the plugins.entries.memory_center block from config.yaml when
+    loaded by Hermes; tests pass an explicit mapping. Missing sections are
+    tolerated. Path overrides also come from environment variables (see
+    _ENV_PATH_OVERRIDES); no secret values are read.
+    """
+    raw = _deep_merge(DEFAULTS, config or {})
+    raw.update(_env_overrides())
+    manifest = os.environ.get("MEMORY_CENTER_INDEX_MANIFEST")
+    if manifest:
+        raw["indexer"] = _deep_merge(raw.get("indexer") or {}, {"manifest_path": manifest})
+    return Config.from_mapping(raw)
+
+
+@dataclass
+class Config:
+    enabled: bool = False
+    vault_root: str = DEFAULTS["vault_root"]
+    memory_dir: str = DEFAULTS["memory_dir"]
+    ledger_path: str = DEFAULTS["ledger_path"]
+    versions_dir: str = DEFAULTS["versions_dir"]
+    local_rag_db: str = DEFAULTS["local_rag_db"]
+    namespace: str = DEFAULTS["namespace"]
+    projects_db: str = DEFAULTS["projects_db"]
+    state_db: str = ""
+    performance: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["performance"]))
+    pre_llm: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["pre_llm"]))
+    write: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["write"]))
+    indexer: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["indexer"]))
+    native_memory_dir: str = DEFAULTS["native_memory_dir"]
+    native_sync: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["native_sync"]))
+    history_search: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["history_search"]))
+
+    def __post_init__(self) -> None:
+        """Expand "~", HERMES_HOME placeholders and env-independent paths."""
+        self.vault_root = _expand_path(self.vault_root)
+        self.ledger_path = _expand_path(self.ledger_path)
+        self.local_rag_db = _expand_path(self.local_rag_db)
+        self.projects_db = _expand_path(self.projects_db)
+        self.native_memory_dir = _expand_path(self.native_memory_dir)
+        self.indexer = copy.deepcopy(self.indexer)
+        if self.indexer.get("manifest_path"):
+            self.indexer["manifest_path"] = _expand_path(self.indexer["manifest_path"])
+        self.history_search = copy.deepcopy(self.history_search)
+
+    @classmethod
+    def from_mapping(cls, raw: dict) -> "Config":
+        pre = raw.get("pre_llm") or {}
+        write = raw.get("write") or {}
+        return cls(
+            enabled=bool(raw.get("enabled", False)),
+            vault_root=str(raw.get("vault_root", DEFAULTS["vault_root"])),
+            memory_dir=str(raw.get("memory_dir", DEFAULTS["memory_dir"])),
+            ledger_path=str(raw.get("ledger_path", DEFAULTS["ledger_path"])),
+            versions_dir=str(raw.get("versions_dir", DEFAULTS["versions_dir"])),
+            local_rag_db=str(raw.get("local_rag_db", DEFAULTS["local_rag_db"])),
+            namespace=str(raw.get("namespace", DEFAULTS["namespace"])),
+            projects_db=str(raw.get("projects_db", DEFAULTS["projects_db"])),
+            state_db=str(raw.get("state_db", "") or ""),
+            performance=copy.deepcopy(_deep_merge(DEFAULTS["performance"], raw.get("performance") or {})),
+            pre_llm=copy.deepcopy(_deep_merge(DEFAULTS["pre_llm"], raw.get("pre_llm") or {})),
+            write=copy.deepcopy(_deep_merge(DEFAULTS["write"], raw.get("write") or {})),
+            indexer=copy.deepcopy(_deep_merge(DEFAULTS["indexer"], raw.get("indexer") or {})),
+            native_memory_dir=str(raw.get("native_memory_dir", DEFAULTS["native_memory_dir"])),
+            native_sync=copy.deepcopy(_deep_merge(DEFAULTS["native_sync"], raw.get("native_sync") or {})),
+            history_search=copy.deepcopy(
+                _deep_merge(DEFAULTS["history_search"], raw.get("history_search") or {})
+            ),
+        )
+
+    # -- paths -------------------------------------------------------------
+    def memory_root(self) -> str:
+        return os.path.join(self.vault_root, self.memory_dir)
+
+    def versions_root(self) -> str:
+        return os.path.join(self.vault_root, self.versions_dir)
+
+    def note_path(self, memory_id: str) -> str:
+        safe = str(memory_id).replace("/", "_").replace("\\", "_")
+        return os.path.join(self.memory_root(), f"{safe}.md")
+
+    # -- guards ------------------------------------------------------------
+    def assert_enabled(self) -> None:
+        if not self.enabled:
+            raise PermissionError("memory_center is disabled; enable it by setting enabled: true")
