@@ -1,12 +1,12 @@
 # Memory Center — Development Guide
 
 **Version:** 0.1.0-20261213
-**Repository:** `/home/admin/.hermes/plugins/memory_center/`
+**Repository:** `$HOME/.hermes/plugins/memory_center/`
 **Status:** Phase 5 complete (2026-12-13). For operators and contributors.
 
 ## 1. Prerequisites
 
-- Python 3.10+; validated on Python 3.14.9 ARM64 (`/home/admin/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3.14`).
+- Python 3.10+; validated on Python 3.14.9 ARM64 (`$HOME/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3.14`).
 - Git.
 - External `local_rag` 1.6.0 plugin (`store.MemoryStore`, `embedder`,
   `service.LocalRagService`), not vendored. Point
@@ -40,7 +40,7 @@ index manifest, native memory, and the Obsidian vault.
 ## 3. Setup
 
 ```bash
-cd /home/admin/.hermes/plugins/memory_center
+cd $HOME/.hermes/plugins/memory_center
 python3 -m venv /tmp/mc-venv  # optional; tests can use system Python
 export PYTHONPATH=/tmp/mc_py_deps   # isolated deps (ruamel etc.) when needed
 export MEMORY_CENTER_LOCAL_RAG_PLUGIN=/tmp/upstream-lr160/local_rag
@@ -54,21 +54,21 @@ lacks dependencies. No installation into the live plugin is required for tests.
 Hermetic suite (57 tests, exit 0, ~7.6 s):
 
 ```bash
-cd /home/admin/.hermes/plugins/memory_center
+cd $HOME/.hermes/plugins/memory_center
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Clean-install harness (fresh clone, isolated work, stub embedder):
 
 ```bash
-git clone /home/admin/.hermes/plugins/memory_center /tmp/mc-clean-head
+git clone $HOME/.hermes/plugins/memory_center /tmp/mc-clean-head
 PYTHONPATH=/tmp/mc_py_deps \
-  /home/admin/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3.14 \
+  $HOME/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3.14 \
   scripts/test_clean_install.py \
   --source /tmp/mc-clean-head \
   --work /tmp/mc_clean_room_head \
   --local-rag /tmp/upstream-lr160/local_rag \
-  --python /home/admin/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3.14 \
+  --python $HOME/.hermes/tools/python-3.14.9+20261021-linux-arm64/bin/python3.14 \
   --skip-real-model --force
 ```
 
@@ -131,13 +131,48 @@ production drift in `HANDOVER.md`.
 
 ## 8. Packaging and release
 
-- Rebuild/refresh `dist/` from Git-tracked files when runtime or harness code
-  changes; update `dist/SHA256SUMS`; verify the tarball hash and extracted tree.
-- Current tarball runtime code matches HEAD; its bundled harness is stale by
-  commit `17c65d7` (rebuild before shipping the harness).
-- No publish/destination is configured. Do not publish externally without a
-  named destination and approval.
-- Package contains no runtime data, vault contents, or credentials.
+`dist/` is generated release output, never source and never committed. The
+release archive is built from one exact Git commit by
+`scripts/build_release.sh`, which refuses a dirty worktree, stages only
+Git-tracked files, and verifies the staged inventory equals the commit's
+tracked inventory minus exclusions.
+
+Exclusions (enforced by the builder and by `install.sh` for non-Git sources):
+
+- `dist/`, `*.tar.gz`, `*.tgz`, `*.sha256`, `SHA256SUMS`, `FROZEN.txt`
+- `__pycache__/`, `*.pyc`, `*.pyo`, `*.egg-info/`, `.pytest_cache/`,
+  `.mypy_cache/`, `.ruff_cache/`
+- runtime data: `*.db`, `*.sqlite3` (and journal/WAL/SHM), `*.lock`, `*.bak`,
+  `*.orig`, `.env`, `auth.json`, ledger/projects databases, local RAG index
+  files, native-sync state, Hermes `state.db`
+- any nested archive or previous release artifact
+
+The builder writes `dist/<name>.tar.gz`, `dist/SHA256SUMS`, and
+`dist/FROZEN.txt` (commit, short hash, date, version, file count, entries,
+SHA-256, size). The archive has one top-level directory and is deterministic
+for a fixed commit (sorted entries, fixed owner/group/mtime, gzip with no
+name/time).
+
+Release procedure:
+
+1. Commit all intended changes; ensure a clean worktree.
+2. `bash scripts/build_release.sh --commit <commit> --out-dir dist`.
+3. Record the commit and SHA-256 in the private release verification record;
+   do not require the archive to match later documentation-only HEAD changes.
+4. Verify the archive inventory, then extract it without `git init` for a bare
+   install test (see `docs/DEPLOYMENT.md`).
+
+`scripts/install.sh` stages Git-tracked files from a clean Git checkout
+(`git archive HEAD`) or, for a non-Git/dirty source, the working tree with the
+same exclusions. It never stages `dist/` or runtime data.
+
+The bundled `test_clean_install.py` is a clean-room harness on a Git checkout
+with a clean worktree; a bare tarball is not a valid harness input (see
+`docs/DEPLOYMENT.md`, "Harness precondition vs installation failure").
+
+No publish/destination is configured. Do not publish externally without a
+named destination and approval. The package contains no runtime data, vault
+contents, or credentials; run the builder's privacy scan before shipping.
 
 ## 9. Deployment and restart constraints
 

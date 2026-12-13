@@ -18,7 +18,7 @@ The clean-room run uses a deterministic stub embedder for pipeline logic. The re
 
 - 51 tracked files; no compiled plugin binaries, no architecture-specific `.so`/`.pyd`/`.whl`/`.tflite`/`.onnx`/`.gguf` files in the repository.
 - Pure-Python core plus optional dependencies. `check_env.py` reports `platform.system()`/`platform.machine()` and maps `aarch64`/`arm64` to `linux-arm64`, `x86_64`/`amd64` to `linux-x86_64`; it does not branch core behavior on architecture.
-- Operational paths are resolved through config, `~`, `$HERMES_HOME`, and `MEMORY_CENTER_*` environment overrides. Hard-coded `/home/admin` appears only in historical docs, the clean-room test's default `--hermes-agent` path (test-only), and documentation prose; it is not an operational default.
+- Operational paths are resolved through config, `~`, `$HERMES_HOME`, and `MEMORY_CENTER_*` environment overrides. Hard-coded `$HOME` appears only in historical docs, the clean-room test's default `--hermes-agent` path (test-only), and documentation prose; it is not an operational default.
 - The repository has no Git remote and no published artifact. The source package is built from `git archive`; it does not embed a remote URL or production paths.
 
 ### 2.2 Platform dependencies

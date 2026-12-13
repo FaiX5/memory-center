@@ -1,7 +1,7 @@
 # Memory Center — Architecture
 
 **Version:** 0.1.0-20261213
-**Repository:** `/home/admin/.hermes/plugins/memory_center/`
+**Repository:** `$HOME/.hermes/plugins/memory_center/`
 **Status:** Phase 5 verification complete (2026-12-13). This document describes the
 current single-repo implementation. It is not a design proposal and adds no features.
 
@@ -160,7 +160,7 @@ assertion, and the 5E contract cover create/update/dedup/native-sync hash
 consistency. `scripts/repair_content_hashes.py` is an isolated diagnostic/repair
 aid for pre-existing stale rows (dry run by default; `--apply` touches only
 `sources`, never vault files, `versions`, or the RAG index) and is not the
-implementation. See `/home/admin/.hermes/memory-center/DEFECTS.md` (MC-DEF-001,
+implementation. See `$HOME/.hermes/memory-center/DEFECTS.md` (MC-DEF-001,
 closed in the working tree).
 
 ## 5. Packaging, install, upgrade, rollback
@@ -189,7 +189,7 @@ closed in the working tree).
 Paths are resolved through `HERMES_HOME`, `@hermes@`, `~`, and env overrides
 (`MEMORY_CENTER_VAULT`, `_LEDGER`, `_PROJECTS_DB`, `_RAG_DB`, `_NATIVE_MEMORY`,
 `_INDEX_MANIFEST`, and the local-rag plugin pointer). Defaults target the live
-Pi layout. Docs use `$HOME`; operational paths avoid hard-coded `/home/admin`
+Pi layout. Docs use `$HOME`; operational paths avoid hard-coded `$HOME`
 outside historical prose/tests.
 
 ## 7. Security and data handling

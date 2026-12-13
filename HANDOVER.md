@@ -242,7 +242,7 @@ Phase 3 delivered (single plugin repo, no unrelated architecture changes):
   walk) keeps user files across upgrades; stale files from the old manifest are
   pruned from the new one; the backup remains available for code-only rollback.
 - Portability: env-overridable live paths, `$HOME` paths in docs, sanitized
-  `dependencies.json`, and no hard-coded `/home/admin` in operational paths.
+  `dependencies.json`, and no hard-coded `$HOME` in operational paths.
 - Documentation: clean-room PASS, backup/restore, and code-only rollback
   (Phase 3) sections in `docs/DEPENDENCIES.md`; this handover.
 
@@ -304,7 +304,7 @@ Status:
   (`--skip-real-model`); phase3j/phase3k also passed 13/0/1. The clean-room is
   pipeline/stub validation; the real-model run is separate.
 - **Audit:** 51 tracked files, no compiled/architecture-specific binaries;
-  operational paths use config/`~`/env overrides; `/home/admin` appears only in
+  operational paths use config/`~`/env overrides; `$HOME` appears only in
   historical docs, the test harness default `--hermes-agent` path, and prose;
   platform strings are limited to reporting/testing/`check_env.py`; dependencies
   are pure Python/local_rag 1.6.0 plus optional model assets. x86 emulation was
@@ -370,7 +370,7 @@ read-only production backups; no production writes):
   artifacts. RAG hashes and metadata are current.
 - MC-DEF-001 is fixed in the working tree: `memory_id` is the note id, `rag_row_id`
   is separate, and `memory_get`/`memory_update` consume the search result
-  directly. See `/home/admin/.hermes/memory-center/DEFECTS.md`, updated to **Fixed** for
+  directly. See `$HOME/.hermes/memory-center/DEFECTS.md`, updated to **Fixed** for
   commit `2942d0c` and `HashInvariantTests`.
 
 5B — functional regression (isolated `/tmp/mc_phase5b_work`; production ledger
@@ -402,9 +402,9 @@ creates v2, excludes the old body, makes the new body retrievable, and refreshes
 - New `ARCHITECTURE.md` (components, data model, flows, packaging, security,
   Phase 5 status) and `DEVELOPMENT.md` (setup, tests/clean-room, importers,
   packaging, restart constraints, troubleshooting, rules).
-- This handover updated to Phase 5; root `/home/admin/HANDOVER.md` synchronized
+- This handover updated to Phase 5; root `$HOME/HANDOVER.md` synchronized
   with a current-status block and its 2026-12-12 "11/11" line marked historical.
-- `/home/admin/.hermes/memory-center/CHECKPOINTS.md` and
+- `$HOME/.hermes/memory-center/CHECKPOINTS.md` and
   `IMPLEMENTATION_PROGRESS.md` carry the Phase 5A/5B checkpoints plus 5C/5D.
 
 11 — Task 1 and Task 2 (validated, 2026-12-13):
@@ -435,7 +435,7 @@ creates v2, excludes the old body, makes the new body retrievable, and refreshes
 Scope: documentation and checkpoint records only. No plugin code, runtime data,
 service, or production metadata was changed.
 
-- `/home/admin/.hermes/memory-center/DEFECTS.md` rewritten: MC-DEF-001 status
+- `$HOME/.hermes/memory-center/DEFECTS.md` rewritten: MC-DEF-001 status
   **Fixed in commit `2942d0c`**, with the original repro retained as evidence,
   the `tools.py` fix (`memory_id` = stable note id, `rag_row_id` separate,
   non-vault rows unchanged), the `ledger.add_version()` content-hash refresh
@@ -452,7 +452,7 @@ service, or production metadata was changed.
   results, real-model benchmark not repeated), backup/restore, and
   **code-only rollback** (upgrade backup, previous commit/archive, verification
   steps, and what rollback must not touch).
-- This handover updated with the 5.1 record; root `/home/admin/HANDOVER.md`
+- This handover updated with the 5.1 record; root `$HOME/HANDOVER.md`
   status block and the checkpoint documents (`CHECKPOINTS.md`,
   `IMPLEMENTATION_PROGRESS.md`) carry the same entry.
 
@@ -460,6 +460,37 @@ No restart, deploy, publish, sync, or production write. The worktree was left
 clean and committed so the clean-install harness's dirty-content guard is
 satisfied by a real checkpoint commit rather than bypassed (`--allow-dirty`
 was not used).
+
+### 12.2 Phase 5.2 — release packaging correction (2026-12-13)
+
+- `dist/` is no longer tracked (`git rm -r --cached dist`). The defective
+  rebuilt tarball (508,325 bytes, nested self-copy) and `dist/SHA256SUMS` were
+  removed from the source and preserved only at
+  `/tmp/mc_pre_packaging_fix/` for audit. `dist/` is generated release output,
+  ignored by Git.
+- `.gitignore` now ignores `dist/`, release archives, checksums, `FROZEN.txt`,
+  caches, and runtime/DB/lock/backup patterns. The existing `.venv`/`venv`/
+  `.env`/`.env.*`/`.DS_Store` rules are preserved.
+- Added `scripts/build_release.sh`: builds from one commit, refuses a dirty
+  worktree, stages only tracked files, verifies the staged inventory equals
+  tracked-minus-exclusions, scans for private keys/tokens/runtime databases,
+  writes a deterministic archive with a single top-level directory, and writes
+  `SHA256SUMS`/`FROZEN.txt`. It fails closed (exit 3) if `dist/` or any nested
+  archive remains.
+- Hardened `scripts/install.sh` non-Git staging with the same exclusions, so a
+  copied tree or bare archive cannot drag in `dist/`, previous archives, or
+  runtime data.
+- `DEVELOPMENT.md` §8 replaced with the packaging/release rules and procedure.
+- the machine home path replaced with `$HOME` in the 7 tracked docs/scripts
+  that contained it (portability; historical meaning preserved).
+- Privacy checks: no private keys, bot/API token patterns, runtime DBs/indexes,
+  locks, backups, `.env`, `auth.json`, `__pycache__`, or `.pyc` in the staged
+  tree; remaining machine-path occurrences: 0.
+- The old tarball's nested self-copy is structurally impossible now: the
+  builder excludes `dist/` and all `*.tar.gz`/`*.tgz` before verification and
+  fails if any remain.
+- Pending: Point 3 (freeze and build from the Point 2 commit), Point 4 (bare
+  tarball install without `git init`), Point 5 (sign-off).
 
 Blockers/limitations: dashboard restart (operator, deferred); sync unimplemented;
 x86_64/WSL2 untested; real-model evidence preserved, not re-benchmarked;

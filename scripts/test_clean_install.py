@@ -18,7 +18,7 @@ Usage:
       --source /path/to/memory_center \
       --work /tmp/mc-clean-room \
       --local-rag /tmp/upstream-lr160/local_rag \
-      --hermes-agent /home/admin/.hermes/hermes-agent \
+      --hermes-agent $HOME/.hermes/hermes-agent \
       --python /path/to/python3 \
       [--model-dir /path/to/embeddinggemma-litert] \
       [--keep-work] [--force] [--allow-dirty] [--skip-real-model]

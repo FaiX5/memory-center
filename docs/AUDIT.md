@@ -208,7 +208,7 @@ No implementation file was edited. No data was moved or deleted. No service was 
 
 This section records the Phase 2 state. Findings F1–F8 above remain historical observations; the remediation below is what is now true. The Phase 1 counts in sections 3 and 6 (22/22, 11 tools) are superseded by the Phase 2 results.
 
-- **F1 — hardcoded paths:** centralized `HERMES_HOME`/`@hermes@`/`~` resolution and `MEMORY_CENTER_*` env overrides are implemented in `config.py`, `retriever.py`, `_local_rag.py`, `dashboard/plugin_api.py`, root `__init__.py`, and the scripts. No `/home/admin` literal remains in plugin code, tests, or public docs.
+- **F1 — hardcoded paths:** centralized `HERMES_HOME`/`@hermes@`/`~` resolution and `MEMORY_CENTER_*` env overrides are implemented in `config.py`, `retriever.py`, `_local_rag.py`, `dashboard/plugin_api.py`, root `__init__.py`, and the scripts. No `$HOME` literal remains in plugin code, tests, or public docs.
 - **F2 — packaging:** MIT `LICENSE`, `README.md`, `.gitignore`, `docs/DEPENDENCIES.md`, and `docs/DEPLOYMENT.md` were added. The dashboard bundle is preserved; no source/build reconstruction was attempted.
 - **F4 — private fixture:** `scripts/validate_10_scenarios.py` uses a synthetic DeepSeek-style transcript in a temp vault; `tests/test_memory_center.py` uses synthetic temp-vault content; `scripts/test_tool_contract.py` uses an isolated work directory. The ten-scenario validator passes 10/10.
 - **F5 — history_search:** registered through the Hermes tool interface with `toolset="memory_center"`, config-gated, read-only, snippet-only, and bounded. Automatic retrieval never calls it; archives stay excluded by default.

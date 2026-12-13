@@ -101,7 +101,7 @@ New: `memory_center/importers.py`, `scripts/import_chatgpt_export.py`, `scripts/
 
 Modified in place: `memory_center/config.py`, `memory_center/retriever.py`, `memory_center/_local_rag.py`, `memory_center/tools.py`, root `__init__.py`, `dashboard/plugin_api.py`, `plugin.yaml`, `scripts/validate_10_scenarios.py`, `scripts/test_tool_contract.py`, `tests/test_memory_center.py`, `tests/test_redaction.py`.
 
-External files left in place and not re-run: `/home/admin/scripts/import_chatgpt_sessions.py`, `/home/admin/scripts/batch_d_sessions.py`, `/home/admin/scripts/unify_obsidian_sessions.py`. The frozen staging backup and `/home/admin/.hermes/memory-center/PHASE2_BASELINE.txt` were not modified.
+External files left in place and not re-run: `$HOME/scripts/import_chatgpt_sessions.py`, `$HOME/scripts/batch_d_sessions.py`, `$HOME/scripts/unify_obsidian_sessions.py`. The frozen staging backup and `$HOME/.hermes/memory-center/PHASE2_BASELINE.txt` were not modified.
 
 ### 4. Decisions adopted in Phase 2
 

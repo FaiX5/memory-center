@@ -102,7 +102,20 @@ if [[ -d "$SOURCE/.git" ]] && command -v git >/dev/null 2>&1; then
   fi
 else
   info "staging working tree from $SOURCE"
-  (cd "$SOURCE" && tar --exclude=.git --exclude=__pycache__ --exclude='*.pyc' --exclude='*.pyo' -cf - .) | tar -x -C "$STAGE"
+  # Non-Git source (e.g. a bare release archive or a copied tree): stage the
+# working tree but never generated release output, archives, caches or runtime
+# data. This is the same boundary the release builder enforces.
+  (cd "$SOURCE" && tar \
+    --exclude=.git \
+    --exclude=dist \
+    --exclude='*.tar.gz' --exclude='*.tgz' --exclude='*.sha256' \
+    --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
+    --exclude='*.db' --exclude='*.sqlite3' --exclude='*.sqlite3-*' \
+    --exclude='*.lock' --exclude='*.bak' --exclude='*.orig' \
+    --exclude='*.egg-info' --exclude='.pytest_cache' \
+    --exclude='.mypy_cache' --exclude='.ruff_cache' \
+    --exclude='.env' --exclude='auth.json' \
+    -cf - .) | tar -x -C "$STAGE"
 fi
 
 if [[ ! -f "$STAGE/plugin.yaml" ]]; then
@@ -164,7 +177,12 @@ else
       info "warning: replaced without a backup; previous tree at $BACKUP_DIR"
     fi
   fi
-  mv -- "$STAGE" "$TARGET"
+  # Ensure the target's parent exists: the default ~/.hermes/plugins does, but a
+# custom --target may not, and mv would otherwise fail after the old target
+# has been moved aside.
+mkdir -p -- "$(dirname -- "$TARGET")"
+
+mv -- "$STAGE" "$TARGET"
   chmod +x -- "$TARGET/scripts/install.sh" "$TARGET/scripts/upgrade.sh" "$TARGET/scripts/uninstall.sh" 2>/dev/null || true
   chmod +x -- "$TARGET/scripts/check_env.py" "$TARGET/scripts/init_runtime.py" 2>/dev/null || true
 

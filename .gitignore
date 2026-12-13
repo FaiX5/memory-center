@@ -1,12 +1,3 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
-.env
-.env.*
-.DS_Store
-
 # Runtime data and generated artifacts (never commit these)
 *.sqlite3
 *.sqlite3-journal
@@ -22,5 +13,28 @@ localrag-*.json.lock
 scratch/
 work/
 
+# Release output and generated packaging (never source, never committed)
+dist/
+*.tar.gz
+*.tgz
+*.sha256
+SHA256SUMS
+FROZEN.txt
+
+# Caches and tool output
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
 # Local scratch and harness output
 .cache/
+.venv/
+venv/
+.env
+.env.*
+.DS_Store
