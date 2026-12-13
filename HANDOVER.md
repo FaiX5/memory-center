@@ -903,3 +903,26 @@ or Hermes core were modified; no restart.
   6F.2 deliberately does not duplicate structured memories.
 - No performance/latency benchmark or production-ledger load test; validation
   is isolated/synthetic. 6F.3 not started.
+
+---
+
+### 14 — Phase 6F.3 persistent archival and historical retrieval (2026-12-13)
+
+**Status: implemented and isolated-validated (45/45); full regression 85/85 OK; production archival and automatic fallback remain disabled; commit pending.**
+
+**Uncommitted changes (plugin repo `/home/admin/.hermes/plugins/memory_center`):**
+- `memory_center/archival.py` (new) — canonical per-session archive writer. It reads Hermes `state.db` read-only, preserves original user/assistant messages in `Sessions/Hermes/<session_id>.md`, keeps compression summaries in a separate `<session_id>.summaries.md` sidecar, generates per-session `_index/<session_id>.md` cards, and appends incrementally with rebuild-on-backfill and duplicate prevention by message/summary IDs. Tool output is omitted by policy; tool-call arguments and transcript content are redacted.
+- `memory_center/ledger.py` — additive `archive_jobs` (queue, lease token/expiry, attempts, last error), `archive_checkpoint` (incl. `last_message_id`), `archive_index` (summary/index paths, hashes, counts, status, attempts, errors), `hermes_meta`, and `hermes_archive_fts`/`hermes_archive_fts_fts` (FTS5 over original and summary messages). Lease reclaim now compares `lease_expires_at` directly against `now` (not `now - lease_seconds`), and stale-lease recovery uses a near-expiry lease in the isolated test.
+- `memory_center/tools.py` — `history_search` tolerates a `sessions` table without `source`/`title`/`archived` columns (NULL/0 placeholders) and exposes `include_transcripts`.
+- `memory_center/hooks.py` — `_archive_tick` scans metadata-only and starts a bounded daemon worker only when both `session_archive.enabled` and `worker.enabled` are true; `_history_fallback` adds bounded hits only when structured results are missing/thin, deduplicates by source, caps results/characters, records `history_fallback_error` on lookup failure, and still returns a result. Missing `import time` added so `_sync_native` no longer raises `NameError`.
+- `memory_center/indexer.py` — archive transcripts/sidecars remain excluded; generated `_index/*.md` cards are indexed as the semantic entry point.
+- `memory_center/config.py` — defaults keep `session_archive.enabled: false`, both archive workers disabled, and `history_search.fallback.enabled: false`.
+
+**Validation after fixes:**
+- Focused isolated suite `/home/admin/.hermes/cache/scratch/6f3_isolated_test.py`: **RESULT PASS (45/45)**, including archival, separate summary sidecars, original-message preservation, no summary duplication, tool-output exclusion, credential redaction, repeat no-op, incremental update, summary-only update, duplicate prevention, ledger rows for jobs/checkpoints/index/FTS, read-only `state.db` and unchanged hash, near-expiry stale-lease recovery, checkpoint advancing to the actual max message ID, historical retrieval, `history_search` schema tolerance, automatic fallback on empty structured memory, short-question suppression, multipart allowance, lookup-error recording, ordinary conversation fast (<50 ms), and production ledger untouched/archive tables absent while disabled.
+- Full existing regression (`python3 -m unittest discover -s tests -v`): **85 tests, OK** (`Ran 85 tests in 26.816s`), exit 0.
+- `py_compile` on all modified/new modules: OK.
+
+**Production state unchanged:** `session_archive.enabled: false`, worker disabled, `history_search.fallback.enabled: false`; no services restarted; no production memories/config/archives modified; no backups restored; no external publish.
+
+**Remaining:** commit the validated implementation in incremental commits, record the commit hash and final status in this `HANDOVER.md` and the root `/home/admin/HANDOVER.md` mirror, then stop. The three pending requirements (dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault) remain recorded in section 10 of the root handover and are not being actioned by this plugin.
