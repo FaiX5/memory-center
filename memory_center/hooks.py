@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -110,6 +111,119 @@ def _sync_native(cfg: Config, budget_s: float) -> None:
         log.info("native sync: +%d created, +%d updated in %dms", result.get("created", 0), result.get("updated", 0), result.get("duration_ms", 0))
 
 
+def _history_fallback(
+    cfg: Config,
+    message: str,
+    result: dict[str, Any],
+    limit: int,
+) -> dict[str, Any]:
+    """Append bounded historical hits when structured memory is absent/thin.
+
+    The explicit ``history_search`` tool remains untouched. This is the
+    automatic path: it only runs when there are no structured hits, or a
+    multi-part question has only one, so a single structured memory cannot
+    crowd out relevant historical facts. It reads state.db and transcripts
+    lexically and never embeds anything.
+    """
+    fallback = (cfg.history_search or {}).get("fallback") or {}
+    if not bool(fallback.get("enabled", False)):
+        return result
+    structured = [r for r in (result.get("results") or []) if str(r.get("type") or "") != "transcript"]
+    if structured and len(structured) >= 2 and len(result.get("results") or []) >= limit:
+        return result
+    if structured and len(structured) == 1 and len(message.split()) <= 8:
+        return result
+    try:
+        hist = tools.history_search(
+            cfg,
+            message,
+            limit=min(
+                max(1, int(fallback.get("max_results", 2))),
+                max(1, int(limit)),
+            ),
+            include_transcripts=bool(fallback.get("include_transcripts", True)),
+        )
+        if not hist.get("ok"):
+            raise RuntimeError(str(hist.get("error") or "history lookup returned not-ok"))
+    except Exception as exc:  # noqa: BLE001 - log loudly, never fail the turn
+        log.warning(
+            "automatic history fallback failed; continuing without historical hits",
+            exc_info=True,
+        )
+        out = dict(result)
+        out["history_fallback"] = {
+            "enabled": True,
+            "reason": "lookup_error",
+            "added": 0,
+            "structured_before": len(
+                [r for r in (result.get("results") or []) if str(r.get("type") or "") != "transcript"]
+            ),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        out["counts"] = dict(result.get("counts") or {})
+        out["counts"]["history_fallback_error"] = 1
+        return out
+    existing = {str(r.get("source") or r.get("id") or "") for r in (result.get("results") or [])}
+    max_chars = max(200, int(fallback.get("max_chars_per_result", 800)))
+    added: list[dict[str, Any]] = []
+    for hit in list(hist.get("message_hits") or []) + list(hist.get("transcript_hits") or []):
+        source = str(hit.get("source") or hit.get("id") or "")
+        if not source or source in existing:
+            continue
+        snippet = str(hit.get("snippet") or "")[:max_chars]
+        if not snippet.strip():
+            continue
+        is_transcript = str(hit.get("source") or "").startswith("transcript:")
+        added.append(
+            {
+                "id": str(hit.get("id") or source),
+                "source": source,
+                "path": str(hit.get("path") or ""),
+                "title": str(hit.get("title") or hit.get("session_id") or "historical message"),
+                "type": "transcript" if is_transcript else "message",
+                "status": "active",
+                "trust": "archive",
+                "score": 0.0,
+                "method": "lexical_history",
+                "updated_at": str(hit.get("timestamp") or ""),
+                "content_hash": "",
+                "snippet": snippet,
+                "body": snippet,
+                "components": {},
+                "project": "",
+                "native_entry": "",
+                "rag_stale": False,
+                "index_mode": "automatic_history_fallback",
+                "aliases": [],
+                "sources": [source],
+                "historical": True,
+                "message_id": str(hit.get("id") or ""),
+                "session_id": str(hit.get("session_id") or ""),
+                "role": str(hit.get("role") or ""),
+            }
+        )
+        existing.add(source)
+        if len(added) >= max(1, int(fallback.get("max_results", 2))):
+            break
+    if not added:
+        return result
+    merged = list(result.get("results") or []) + added
+    out = dict(result)
+    out["results"] = merged
+    out["limit"] = len(merged)
+    out["limit_requested"] = int(result.get("limit_requested") or limit)
+    out["mode"] = str(result.get("mode") or "hybrid_lexical") + "+automatic_history"
+    out["history_fallback"] = {
+        "enabled": True,
+        "reason": "structured_missing_or_thin",
+        "added": len(added),
+        "structured_before": len(structured),
+    }
+    out["counts"] = dict(result.get("counts") or {})
+    out["counts"]["history_fallback"] = len(added)
+    return out
+
+
 def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
     cfg = _cfg()
     if cfg is None or not cfg.enabled:
@@ -164,6 +278,7 @@ def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
             "fallback_reason": retriever_error or "legacy_lexical",
             "counts": {},
         }
+    result = _history_fallback(cfg, message, result, limit)
     if not result.get("results"):
         # Nothing cleared the adaptive floor: record the negative decision and
         # inject nothing rather than guessing.
@@ -207,6 +322,7 @@ def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
                         "limit_requested": result.get("limit_requested"),
                         "counts": result.get("counts", {}),
                         "fallback": result.get("fallback_reason") or "",
+                        "history_fallback": result.get("history_fallback") or {},
                         "retriever_error": retriever_error,
                         "results": [
                             {
@@ -302,6 +418,43 @@ def post_tool_call(**kwargs: Any) -> None:
     return None
 
 
+_archive_thread: threading.Thread | None = None
+_archive_lock = threading.Lock()
+
+
+def _archive_tick(cfg: Config) -> None:
+    """Keep archive jobs current and start one bounded background drain.
+
+    The scan reads only session/message metadata from read-only state.db.  The
+    worker itself is bounded and leases its work, so a slow archive cannot
+    stall the active turn; the hook returns immediately.
+    """
+    if not (cfg.session_archive or {}).get("enabled", False):
+        return
+    try:
+        from .archival import run_archive_worker, scan_state_archives
+
+        scan_state_archives(cfg)
+        worker_cfg = cfg.session_archive.get("worker", {}) or {}
+        if not bool(worker_cfg.get("enabled", False)):
+            return
+        with _archive_lock:
+            if _archive_thread is not None and _archive_thread.is_alive():
+                return
+            _archive_thread = threading.Thread(
+                target=lambda: run_archive_worker(
+                    cfg,
+                    max_seconds=float(worker_cfg.get("max_seconds", 20.0)),
+                    limit=int(worker_cfg.get("max_sessions_per_run", 2)),
+                ),
+                name="hermes-archive-worker",
+                daemon=True,
+            )
+            _archive_thread.start()
+    except Exception as exc:  # noqa: BLE001 - archival must never break the turn
+        log.debug("archive tick skipped: %s", exc)
+
+
 def post_llm_call(**kwargs: Any) -> None:
     """Drain one completed user turn into the persistent extraction queue.
 
@@ -313,6 +466,7 @@ def post_llm_call(**kwargs: Any) -> None:
     cfg = _cfg()
     if cfg is None or not cfg.enabled:
         return None
+    _archive_tick(cfg)
     if not (cfg.automatic_extraction or {}).get("enabled", False):
         return None
     try:

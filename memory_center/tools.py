@@ -851,9 +851,32 @@ def _history_state_hits(cfg: Config, query: str, terms: list[str], limit: int) -
         else:
             conds = "1=1"
             params = [limit]
+        session_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        select_parts = [
+            "m.id",
+            "m.session_id",
+            "m.role",
+            "m.timestamp",
+            "m.content",
+            "m._compressed_summary",
+        ]
+        if "source" in session_cols:
+            select_parts.append("s.source")
+        else:
+            select_parts.append("NULL AS source")
+        if "title" in session_cols:
+            select_parts.append("s.title")
+        else:
+            select_parts.append("NULL AS title")
+        if "archived" in session_cols:
+            select_parts.append("s.archived")
+        else:
+            select_parts.append("0 AS archived")
         rows = conn.execute(
-            "SELECT m.id, m.session_id, s.source, s.title, s.archived, m.role, m.timestamp,"
-            " m.content, m._compressed_summary"
+            "SELECT " + ", ".join(select_parts) +
             " FROM messages m LEFT JOIN sessions s ON s.id = m.session_id"
             f" WHERE {conds} ORDER BY m.timestamp DESC LIMIT ?",
             params,
