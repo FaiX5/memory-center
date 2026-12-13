@@ -4,8 +4,9 @@
 compatibility, 5B functional regression, 5C deployment readiness, 5D
 documentation) are complete and checkpointed. 5A: 24/24 on the repaired isolated snapshot (23/23 on the pre-repair production
 snapshot with its two legacy ledger WARNs); 5B: 15/15 isolated; 57/57 hermetic
-tests; clean install passes. MC-DEF-001 (`vault_search` rowid `memory_id`) is
-fixed in the working tree and validated: `memory_id` is the stable Obsidian note
+tests; final release package built from the commit containing this file and
+clean-installed from its git tree (13/13/0/1). MC-DEF-001 (`vault_search` rowid `memory_id`) is
+fixed in commit `2942d0c` and validated: `memory_id` is the stable Obsidian note
 id and `rag_row_id` carries the local_rag primary key separately.
 `memory_update` now refreshes `sources.content_hash` automatically, verified by
 `HashInvariantTests` and the isolated 5B/5E harnesses. Two integrity-metadata
@@ -13,7 +14,6 @@ WARNs remain: 10/38 non-ledger native-mirror notes carry a source hash instead
 of a body hash (expected migration artifacts), and the pre-repair snapshot shows
 2/27 ledger rows that the repair utility corrects on `/tmp` copies. No restart,
 deploy, publish, sync, or production write.
-No restart, deploy, publish, sync, or production write.
 
 **Scope freeze:** No semantic retrieval enhancements, dashboard redesign, or
 other unrelated feature development was undertaken. The dashboard bundle is
@@ -36,9 +36,10 @@ in this phase required a restart; this is the fallback command for the operator.
 **Live enablement:** runtime `plugins.entries.memory_center` is enabled with
 `auto_memory_ops: allow`; `plugin.yaml` defaults remain disabled-by-default.
 This is documented production drift, not a code defect.
-**Local Git:** commits include `17c65d7` (clean-install harness binary fix);
-code HEAD is `17c65d7`; this handover/docs update is committed separately. Clean
-tree; no remote configured.
+**Local Git:** commits include `17c65d7` (clean-install harness binary fix)
+and `2942d0c` (Task 1/2 fix, hash invariants, docs); the final documentation
+checkpoint commit contains this file. Code HEAD is the final checkpoint commit.
+Clean tree; no remote configured.
 
 ---
 
@@ -309,9 +310,11 @@ Status:
   are pure Python/local_rag 1.6.0 plus optional model assets. x86 emulation was
   not run (qemu-user-static is an available Debian candidate, but no QEMU
   user-emulation test was performed).
-- **Package:** a source tarball is prepared from Git-tracked files at
-  `dist/memory-center-0.1.0-20261213.tar.gz` with `dist/SHA256SUMS`; it contains
-  no runtime data, vault contents, credentials, or production paths. ARM64 is
+- **Package:** a source tarball is built from Git-tracked files at
+  `dist/memory-center-0.1.0-20261213.tar.gz` with `dist/SHA256SUMS`; its
+  SHA-256 is recorded there and in the release log. It contains no runtime
+  data, vault contents, credentials, or production paths, and its bundled
+  `test_clean_install.py` is the fixed copy. ARM64 is
   validated by the clean-room/real-model runs; x86_64 Linux and WSL2 are **not
   tested**, so no compatibility claim is made. The installer contains no
   platform-specific binaries; architecture neutrality is not execution evidence.
@@ -367,8 +370,8 @@ read-only production backups; no production writes):
   artifacts. RAG hashes and metadata are current.
 - MC-DEF-001 is fixed in the working tree: `memory_id` is the note id, `rag_row_id`
   is separate, and `memory_get`/`memory_update` consume the search result
-  directly. See `/home/admin/.hermes/memory-center/DEFECTS.md` (updated after the
-  commit) and `HashInvariantTests`.
+  directly. See `/home/admin/.hermes/memory-center/DEFECTS.md`, updated to **Fixed** for
+  commit `2942d0c` and `HashInvariantTests`.
 
 5B — functional regression (isolated `/tmp/mc_phase5b_work`; production ledger
 backed up before/after; writes confined to the copy): 15/15 pass on
@@ -381,11 +384,13 @@ creates v2, excludes the old body, makes the new body retrievable, and refreshes
 57/57 OK (7.6 s).
 
 5C — deployment readiness:
-- Clean install from a fresh clone at `17c65d7` exits 0 (harness fixed for the
-  binary `dist` archive); 13/13/0/1 expected with stub embedder.
+- Clean install from the final release package (extracted, initialized as a
+  git tree at the final checkpoint commit) exits 0: 13 passed, 0 failed,
+  1 skipped with the stub embedder.
 - Dist tarball runtime code (`tools.py`, `config.py`, `plugin_api.py`,
-  `HANDOVER.md`) matches HEAD; its bundled `test_clean_install.py` is the
-  pre-fix copy. Tarball SHA-256 matches `dist/SHA256SUMS`/git blob.
+  `HANDOVER.md`, `CHANGELOG.md`) matches HEAD; its bundled
+  `test_clean_install.py` is the fixed copy. Tarball SHA-256 matches
+  `dist/SHA256SUMS`; the file list equals `git ls-tree -r HEAD`.
 - Live dashboard PID 1428 predates `plugin_api.py` (`a0ff5da`/later); it serves
   older code until an operator restart. Restart/deploy is not permitted in this
   session.
@@ -421,11 +426,42 @@ creates v2, excludes the old body, makes the new body retrievable, and refreshes
   `sources` rows on isolated copies; it never writes vault files, `versions`, or
   the RAG index and has not been run against production. On the repaired 5A
   snapshot the 2/27 ledger rows are current; production remains untouched.
-- Committed as the validated Task 1/2 checkpoint; the release package and clean
-  install are rebuilt/re-run from that commit, with docs/checkpoints updated.
+- Committed as `2942d0c` (Task 1/2). The final documentation checkpoint commit
+  contains this file; the release package is built from that final HEAD and its
+  clean install passes 13/13/0/1 (see 5C).
 
-Blockers/limitations: dashboard restart (operator, deferred); dist harness
-staleness (rebuild/revalidate before shipping); sync unimplemented;
+## 12. Phase 5.1 — final documentation closure (2026-12-13)
+
+Scope: documentation and checkpoint records only. No plugin code, runtime data,
+service, or production metadata was changed.
+
+- `/home/admin/.hermes/memory-center/DEFECTS.md` rewritten: MC-DEF-001 status
+  **Fixed in commit `2942d0c`**, with the original repro retained as evidence,
+  the `tools.py` fix (`memory_id` = stable note id, `rag_row_id` separate,
+  non-vault rows unchanged), the `ledger.add_version()` content-hash refresh
+  fix, and the isolated repair results (2 stale `sources` rows corrected on
+  `/tmp` copies; 0 remain in the repaired snapshot; 11 no-ledger-source notes
+  reported and not modified; production dry-run only, never `--apply`).
+- `docs/DEPLOYMENT.md` rewritten as the single operational reference: path
+  model, private runtime data, **controlled deployment** (freeze/build → staged
+  bare-tarball install without `git init` → verify install/12-tool contract/
+  memory save+retrieve/dashboard smoke/promotion), the
+  **harness-precondition-vs-installation-failure** distinction
+  (`test_clean_install.py` requires a Git checkout with a clean worktree; a
+  bare archive is not one), **validation evidence** (existing Phases 3–5
+  results, real-model benchmark not repeated), backup/restore, and
+  **code-only rollback** (upgrade backup, previous commit/archive, verification
+  steps, and what rollback must not touch).
+- This handover updated with the 5.1 record; root `/home/admin/HANDOVER.md`
+  status block and the checkpoint documents (`CHECKPOINTS.md`,
+  `IMPLEMENTATION_PROGRESS.md`) carry the same entry.
+
+No restart, deploy, publish, sync, or production write. The worktree was left
+clean and committed so the clean-install harness's dirty-content guard is
+satisfied by a real checkpoint commit rather than bypassed (`--allow-dirty`
+was not used).
+
+Blockers/limitations: dashboard restart (operator, deferred); sync unimplemented;
 x86_64/WSL2 untested; real-model evidence preserved, not re-benchmarked;
 retrieval latency remains high (6.7–8.4 s/query). No production writes, restart,
 deploy, publish, or sync.
