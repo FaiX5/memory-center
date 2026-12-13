@@ -746,3 +746,24 @@ re-tested in 6C.
 **Live dashboard — data current, loaded code stale.** `/api/plugins/memory_center/overview` HTTP 200: `api_marker mc-2026-12-12-unified-v1`, `memory_notes:40`, ledger `29/33/314/0/0`, `state_db 133/27,441`, RAG `vault 826 + default:local 14 = 840`. Dashboard process PID 1428 started 2026-12-12 14:18:59, before `plugin_api.py` 2026-12-12 23:44:46 and `tools.py` 2026-12-13 04:17, so loaded-code freshness is not proven. `/search` returned HTTP 401 in the final short-lived-token probe (access/session quirk); the 6C/6D `/search` stable-ID result and this `/overview` 200 remain valid.
 
 **6E verdict.** Installed code passes; live deployment regression is **not resolved**. Phase 6 is **not complete**. Remaining blocker: operator restart of `hermes-gateway.service` from a separate SSH terminal, then re-run the live `vault_search` JSONL check and confirm `memory_id` starts with `mc_` and `rag_row_id` is present; optionally restart the dashboard to prove loaded-code freshness. No extra memories, metadata repairs, reinstalls, restarts, reindexes, synchronizations or publications were performed by the assistant.
+
+### 13 — Phase 6F.1 implementation and isolated validation (2026-12-13)
+
+**Status: 6F.1 implementation complete and isolated-validated. `automatic_extraction.enabled` remains `false` in the shipped/default configuration, so no production runtime path was exercised. 6F.2 remains unwired and untouched for this checkpoint.**
+
+**Implementation (commit `80e8afc`, branch `main`).**
+- `memory_center/extraction.py` — deterministic, LLM-free, network-free fact extraction from user-authored text only. Parses subject–predicate–object statements, corrections, relationships, ages, species, locations, and preferences; filters secrets, vague status words, hedges/uncertain statements, questions, and casual text. Uses `merge_fact` for field-level writes and quarantine decisions.
+- `memory_center/ledger.py` — added `quarantine`, `extraction_jobs`, `extraction_checkpoints`, `extraction_results` (with `fact_key`), and `extraction_meta` tables; `enqueue_extraction` with durable `dedupe_key`/`ON CONFLICT DO NOTHING`, `set_extraction_checkpoint`, `get_meta`/`set_meta`, and `reclaim_stale_extraction_jobs` for orphaned `running` jobs after a lease.
+- `memory_center/config.py` — added `automatic_extraction` defaults (`enabled: false`, worker poll 2.0 s, max 5 jobs/min, 5 attempts, 2.0 s debounce, 3 facts/turn, 0.55 minimum confidence, 0.70 auto-write confidence, 120 s job lease, 500 pending) and deep-merge/`__init__` handling.
+- `memory_center/hooks.py` — `post_llm_call` enqueues one completed user turn into the ledger queue; it never depends on the main LLM calling `memory_write` and returns without writing a raw transcript. It is gated on `automatic_extraction.enabled`.
+- `__init__.py` — registers `post_llm_call` and starts the extraction worker only when the plugin is enabled **and** `automatic_extraction.enabled` is true.
+- `plugin.yaml` — declares `post_llm_call`.
+- `tests/test_automatic_extraction.py` — 10 isolated unittest cases covering correction/version history, dedupe by message ID/content, no-op identical values, location/relationship persistence, conflict/age-regression quarantine, secret non-copying, ambiguous/vague/casual filtering, queue survival across `/new`/new sessions, interrupted-job recovery via lease, resource-pressure deferral/resume, and `post_llm_call` enqueue without a memory-write tool.
+
+**Validation evidence.**
+- `python3 -m py_compile` on all modified/new modules and tests: `COMPILE_OK`.
+- `python3 -m unittest discover -s tests -p 'test_*.py'`: **67 tests, OK** (includes the new 10; `test_memory_center.py` hook expectation updated to include `post_llm_call`).
+- Isolated smoke test with 14 messages (duplicate, age 3→4→5 with versions, species, conflict, age regression, secret, project, preference, mother, casual, Lisbon location): exit 0. Prior to the latest patches the known `Lisbon` gap was confirmed and fixed; the current suite includes it.
+- No production memory written, no production restart, no gateway test, no backup restore, no metadata repair, no synchronization, no external publish.
+
+**Remaining.** 6F.2 `merge.py` exists as an unwired helper and is **not** part of this commit; no `memory_write` path uses it. 6F.3 archival, 6F.4 formal measurement, and 6F.5 deployment preparation are not started. Next: report this checkpoint and wait for approval before wiring entity-aware merging.

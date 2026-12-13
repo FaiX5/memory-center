@@ -224,3 +224,12 @@ Remaining blockers/limitations: dashboard restart (operator, deferred); dist
 harness staleness (rebuild/revalidate before shipping); sync unimplemented;
 x86_64/WSL2 untested; real-model evidence preserved, not re-benchmarked;
 retrieval latency is high on the Pi.
+
+## 9. Phase 6F.1 — automatic fact extraction checkpoint (2026-12-13)
+
+**Status: isolated-validated; disabled by default. 6F.2 remains unwired.**
+
+- `extraction.py` is a separate deterministic pipeline: user-authored text → normalized facts → durable `extraction_jobs` queue → single bounded worker → `merge_fact` into the vault. It never writes `state.db` and never stores raw transcripts; a missing message ID fails the job rather than recording a transcript.
+- `ledger.py` owns queue/checkpoint/result state; `config.py` owns the default budget and disabled gate; `hooks.py` provides the `post_llm_call` enqueue boundary. The worker starts only when `automatic_extraction.enabled` is true.
+- Recovery is restart-safe: checkpoints advance per session, jobs are keyed by message ID/content hash, and stale `running` jobs are reclaimed after a lease. Under resource pressure jobs are deferred, not permanently skipped.
+- `merge.py` exists as an unwired 6F.2 helper; it is not imported by the 6F.1 path and no explicit memory write uses it.

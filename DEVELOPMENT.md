@@ -223,3 +223,13 @@ so another session can resume without repeating work. Keep the root handover and
 `CHECKPOINTS.md`/`IMPLEMENTATION_PROGRESS.md` synchronized so they do not report
 conflicting statuses. Designate the plugin `HANDOVER.md` as the authoritative
 development checkpoint.
+
+## 12. Phase 6F.1 — automatic fact extraction checkpoint (2026-12-13)
+
+**Status: implementation complete and isolated-validated; `automatic_extraction.enabled` is `false` by default. 6F.2 remains unwired.**
+
+- New `extraction.py` performs deterministic, LLM-free extraction from user-authored text only, queues jobs by `state.db` message ID, and defers under resource pressure rather than dropping work.
+- New ledger tables and methods: `extraction_jobs`, `extraction_checkpoints`, `extraction_results`, `quarantine`, `extraction_meta`; `enqueue_extraction` deduplicates by message/content key; `reclaim_stale_extraction_jobs` recovers orphaned jobs after a lease.
+- `post_llm_call` enqueues one completed user turn without requiring a `memory_write` tool call; the worker starts only when automatic extraction is enabled.
+- `tests/test_automatic_extraction.py` adds 10 isolated cases; the full suite is 67 tests and passes.
+- No production memory, service restart, gateway test, backup restore, metadata repair, synchronization, or external publish was performed.

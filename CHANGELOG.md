@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — Phase 6F.1 (2026-12-13)
+
+### Added
+- `memory_center/extraction.py` — deterministic, LLM-free, network-free fact
+  extraction from user-authored text; supports ages, species, locations,
+  relationships, preferences, corrections, and explicit conflict/ambiguity
+  quarantine. Extraction remains disabled by default (`automatic_extraction.enabled: false`).
+- `memory_center/ledger.py` — durable `extraction_jobs`, `extraction_checkpoints`,
+  `extraction_results`, `quarantine`, and `extraction_meta` tables, plus
+  `enqueue_extraction`, checkpointing, and stale-job reclamation.
+- `memory_center/hooks.py` — `post_llm_call` enqueue path that does not depend on
+  the main LLM calling `memory_write`; the background worker is started only when
+  automatic extraction is enabled.
+- `tests/test_automatic_extraction.py` — 10 isolated regression tests.
+- `plugin.yaml` / package wiring for the `post_llm_call` hook.
+
+### Verification
+- `py_compile` on modified/new modules and tests: OK.
+- Full isolated suite: **67 tests, OK** (57 existing + 10 new).
+- Isolated 14-message smoke: exit 0; age 3→4→5 with version history, species,
+  relationship/location, project, preference, correction, duplicate no-op,
+  secret quarantine without secret copy, conflict/age-regression quarantine, and
+  casual/vague/ambiguous filtering.
+
 ## 0.1.0-20261213 (2026-12-13)
 
 ### Fixed
