@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — Phase 6F.3 — persistent session archival and historical retrieval (2026-12-13)
+
+### Added
+- `memory_center/archival.py` — canonical archive writer for Hermes sessions. It reads Hermes `state.db` read-only, preserves original user/assistant messages in `Sessions/Hermes/<session_id>.md`, keeps compression summaries in a separate `<session_id>.summaries.md` sidecar, and maintains per-session index cards under `Sessions/Hermes/_index/`. Tool output is omitted by policy (`include_tool_output: false`). Incremental updates append new messages/summaries; a backfill after a later message rebuilds the canonical transcript so no stale gap can appear. Redaction is applied to tool-call arguments and transcript content.
+- `memory_center/ledger.py` — `archive_jobs` (queue, lease, attempts, last error), `archive_checkpoint` (global/high-water checkpoint), `archive_index` (transcript/summary/card hashes and counts) and `hermes_archive_fts` / `hermes_archive_fts_fts` (SQLite FTS5 over original and summary messages). Archive jobs and checkpoints live only in the Memory Center ledger; the plugin never opens `state.db` read-write.
+- `memory_center/tools.py` — `history_search` now tolerates a `sessions` table without `source`/`title`/`archived` columns (returns NULL/0 placeholders) and accepts `include_transcripts` to enable or disable transcript hits. The explicit tool and the automatic fallback share the same bounded, lexical, embedding-free lookup path.
+- `memory_center/hooks.py` — `_archive_tick` scans metadata-only when `session_archive.enabled` is true and starts the bounded, leased worker only when `worker.enabled` is true; otherwise it returns immediately. `_history_fallback` adds historical hits only when structured results are missing/thin, deduplicates by source, caps results/characters, and on lookup failure records `history_fallback_error` in the counts while still returning a result. A missing `time` import was added so `_sync_native` no longer raises `NameError` in `pre_llm_call`/`post_tool_call`.
+- `memory_center/indexer.py` — archive transcripts and summary sidecars remain excluded from the normal vault index; the generated `_index/<session_id>.md` cards are the semantic entry point so one conversation is not embedded twice.
+- `memory_center/config.py` — defaults keep `session_archive.enabled: false`, its worker disabled, its index worker disabled, and `history_search.fallback.enabled: false`.
+
+### Verification
+- Focused isolated suite `/home/admin/.hermes/cache/scratch/6f3_isolated_test.py`: **RESULT PASS (45/45)** covering archival, separate summary sidecars, original-message preservation, no summary duplication, tool-output exclusion, credential redaction, repeat no-op, incremental update, summary-only update, duplicate prevention, ledger rows for jobs/checkpoints/index/FTS, read-only `state.db` and unchanged hash, stale-lease recovery, checkpoint advancing to the real max message ID, historical retrieval, `history_search` schema tolerance, automatic fallback on empty structured memory, short-question suppression, multipart allowance, lookup-error recording, and ordinary conversations avoiding fallback lookup in under 50 ms.
+- Full existing regression: **85 tests, OK** (`Ran 85 tests in 26.816s`) after adding the missing `time` import. The previous 82/85 run was superseded.
+- `py_compile` on all modified/new modules: OK.
+
+### Known issues / limits
+- Production archival remains disabled and has not run against production state; no live archival job, checkpoint write, or production memory change was performed.
+- No large-session, distributed, or long-running archival benchmark; latency evidence is the isolated ordinary-conversation measurement (<50 ms) and not a production load test.
+- Dashboard Search/nonworking tabs, merged-memory dashboard, and encrypted Secret Vault requirements remain unactioned and are recorded separately.
+- 6F.3 is isolated-validated and committed pending this final documentation pass; production services were not restarted.
+
 ## Unreleased — Phase 6F.2 (2026-12-13)
 
 ### Added

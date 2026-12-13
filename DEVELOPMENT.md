@@ -258,3 +258,14 @@ development checkpoint.
   sensitive filtering, age regression, contract/opt-in, hash consistency).
 - Run with `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
   -p 'test_*.py'` from the plugin root; the full suite is 85 tests.
+
+## 14. Phase 6F.3 — persistent session archival and historical retrieval (2026-12-13)
+
+**Status: implementation and isolated validation complete; full regression 85/85 OK; production archival and fallback remain disabled; commit pending.**
+
+- `memory_center/archival.py` is the canonical archive worker: it opens Hermes `state.db` read-only, preserves original user/assistant messages, writes compression summaries to a separate `<session_id>.summaries.md` sidecar, and generates per-session index cards under `Sessions/Hermes/_index/`. It supports incremental appends, summary-only updates, rebuild-on-backfill, duplicate prevention by message/summary IDs, redaction, and tool-output omission by policy.
+- `ledger.py` owns `archive_jobs` (queue/lease/attempts/error), `archive_checkpoint`, `archive_index` (hashes/counts/transcript/summary/card paths), and `hermes_archive_fts`/`hermes_archive_fts_fts` (FTS5 over original and summary messages). Jobs and checkpoints live only in `ledger.sqlite3`; `state.db` is never opened read-write.
+- `tools.history_search` supports `include_transcripts`, tolerates missing `sessions.source/title/archived` columns, and exposes original-message and transcript hits. `_history_fallback` in `hooks.py` adds bounded historical hits only when structured results are missing/thin, deduplicates sources, caps limits/characters, records lookup errors in counts, and returns the original result on failure. Both default to off except `history_search.enabled` itself.
+- `hooks._archive_tick` is a metadata-only no-op when `session_archive.enabled` is false and starts a daemon worker only when `worker.enabled` is true. `indexer.py` keeps transcripts/sidecars out of the normal vault index while indexing the generated `_index/` cards.
+- `tests` focused isolation: `/home/admin/.hermes/cache/scratch/6f3_isolated_test.py` passes 45/45 checks; the existing suite passes 85/85 after adding the missing `import time` in `hooks.py`.
+- No production service restart, production archive job/checkpoint, production memory/config change, backup restore, or external publish was performed.

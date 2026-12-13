@@ -276,3 +276,17 @@ rejected before the write.
 
 **Synchronization.** No duplicate structured memories are written; native
 synchronization remains a separate concern.
+
+## 11. Phase 6F.3 — persistent session archival and historical retrieval (2026-12-13)
+
+**Status: implemented and isolated-validated (45/45); full regression 85/85 OK; production archival and automatic fallback remain disabled by default; commit pending.**
+
+**Archive pipeline.** `archival.archive_session` opens Hermes `state.db` read-only, reconstructs a session's canonical message list (original user/assistant messages plus compression summaries), and renders two artifacts: a transcript containing original messages and a separate `*.summaries.md` sidecar containing only summaries. A per-session index card under `Sessions/Hermes/_index/` is the semantic entry point. New messages are appended by ID; a summary-only update appends to the sidecar; a backfill arriving after later messages rebuilds both files from canonical state, preventing a stale gap. Re-running unchanged content writes nothing (`changed: False`). Tool output is omitted by policy, while tool-call metadata is retained and arguments are redacted.
+
+**Durable state.** All queue/checkpoint/index state is in the Memory Center `ledger.sqlite3`: `archive_jobs` carries session status, attempts, lease token/expiry, run-after, and last error; `archive_checkpoint` carries the high-water checkpoint; `archive_index` carries transcript/summary/card paths, hashes, counts and index status; `hermes_archive_fts`/`hermes_archive_fts_fts` carry original and summary messages for bounded retrieval. `scan_state_archives` reads only session/message metadata from read-only `state.db`; `archive_session` lazily reads bodies only when it has work. The worker leases jobs and reclaims stale leases, so a crash does not silently drop work.
+
+**Index policy.** `indexer.py` excludes transcript files and summary sidecars from the normal vault scan while still indexing the generated `_index/*.md` cards. This keeps one conversation from being embedded twice and lets archive cards act as retrieval entry points.
+
+**Historical retrieval.** `tools.history_search` supports explicit `include_transcripts` and returns structured memory plus original-message/transcript hits. `_history_fallback` in `hooks.py` is opt-in and only runs when structured results are missing or thin; it deduplicates by source, caps results/characters, and records lookup errors in the result counts instead of failing the turn. The automatic path remains disabled by default; `history_search.enabled` itself stays true for the explicit tool.
+
+**Read-only/lease invariants.** `state.db` is opened read-only and its hash is unchanged by archival; the ledger is writable. Production defaults keep `session_archive.enabled: false`, both archive workers disabled, and `history_search.fallback.enabled: false`, so importing/configuring the plugin changes nothing on disk until an operator explicitly enables it.
