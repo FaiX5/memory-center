@@ -4,8 +4,9 @@
 compatibility, 5B functional regression, 5C deployment readiness, 5D
 documentation) are complete and checkpointed. 5A: 24/24 on the repaired isolated snapshot (23/23 on the pre-repair production
 snapshot with its two legacy ledger WARNs); 5B: 15/15 isolated; 57/57 hermetic
-tests; final release package built from the commit containing this file and
-clean-installed from its git tree (13/13/0/1). MC-DEF-001 (`vault_search` rowid `memory_id`) is
+tests; final release package built from commit `410b1ee` and bare-installed
+from the tarball without `git init` (12/12 tool contract, runtime init,
+background indexing, dashboard 3 notes; see §12.3). MC-DEF-001 (`vault_search` rowid `memory_id`) is
 fixed in commit `2942d0c` and validated: `memory_id` is the stable Obsidian note
 id and `rag_row_id` carries the local_rag primary key separately.
 `memory_update` now refreshes `sources.content_hash` automatically, verified by
@@ -489,10 +490,66 @@ was not used).
 - The old tarball's nested self-copy is structurally impossible now: the
   builder excludes `dist/` and all `*.tar.gz`/`*.tgz` before verification and
   fails if any remain.
-- Pending: Point 3 (freeze and build from the Point 2 commit), Point 4 (bare
-  tarball install without `git init`), Point 5 (sign-off).
+- Points 3–5 completed in §12.3: freeze at `410b1ee`, final archive and
+  SHA-256, bare-tarball install without `git init`, tool contract 12/12,
+  background indexing, dashboard, and sign-off. The documentation-only
+  follow-up commit does not trigger a rebuild.
 
 Blockers/limitations: dashboard restart (operator, deferred); sync unimplemented;
 x86_64/WSL2 untested; real-model evidence preserved, not re-benchmarked;
 retrieval latency remains high (6.7–8.4 s/query). No production writes, restart,
 deploy, publish, or sync.
+
+### 12.3 Phase 5.3–5.5 — release freeze, bare-tarball validation, final sign-off (2026-12-13)
+
+**Frozen source:** commit `410b1eeeea5cd02efe7c19057a9be43397e7f638`
+(`410b1ee`), "Phase 5.2: exclude dist/ and generated artifacts from source
+packages". This is the exact commit the release archive was built from.
+
+**Final archive:** `dist/memory-center-0.1.0-20261213-410b1eee.tar.gz`
+SHA-256 `ab9bb40306eb1eb4e997e3230b014d24c5248d3af2af91317637a182188dd135`
+(184,257 bytes). `dist/SHA256SUMS` verifies, and a clean rebuild from `HEAD`
+produces the identical hash (deterministic). Inventory: 54 files, equal to
+`git ls-tree -r HEAD` minus the top-level `dist/`; no nested archives, no
+`dist/` inside, no runtime DBs/locks/backups/.env/auth.json/__pycache__/.pyc,
+no `/home/admin` literals, no private keys or token patterns; the dashboard
+bundle (`dashboard/dist/index.js`, `style.css`) is included. The builder's
+privacy scan excludes only the synthetic redaction fixture
+(`tests/test_redaction.py`), which contains a literal placeholder, not a key.
+
+**Bare-tarball install (Point 4):** extracted to an isolated directory without
+`git init`; `install.sh` took its non-Git staging path and installed to an
+isolated plugin directory. Result: exit 0; `check_env.py` 12 checks / 0 failed /
+1 warning (live-dependency customization markers, expected with upstream
+local_rag 1.6.0); runtime init created the ledger
+(events/jobs/quarantine/sources/versions) and projects
+(audit/decisions/milestones/projects) schemas, the RAG manifest, `install.json`
+and `MANIFEST.sha256`; `sha256sum -c MANIFEST.sha256` passes. The tool contract
+run against the installed plugin reports 12/12 tools registered,
+`all_ok=true`, 0 failures (25 results). Background indexing on the installed
+runtime indexed the probe notes (gamma indexed, retrieval hit 1; 3 RAG
+memories, manifest written). Dashboard: `/health` 200 ok (vault/ledger/
+plugin_files true; state_db false only because the isolated home has no Hermes
+state.db), `/overview` 200 with `memory_notes=3`, `/projects` 200.
+
+**Harness distinction:** `scripts/test_clean_install.py` requires a Git
+checkout with a clean worktree because it runs `git archive HEAD`; it is not a
+bare-tarball installer. The bare tarball was therefore installed with
+`install.sh` directly. A harness precondition failure would not be an
+installation failure. The existing clean-room result (13 passed / 0 failed /
+1 skipped / 14 checks, commit `0db00a5`, stub embedder) is retained as prior
+evidence; the real-model benchmark was not repeated.
+
+**Regression on the final commit:** hermetic suite 57/57 OK (7.758 s) on
+`410b1ee`; tool contract 12/12 on the installed final plugin; bare install and
+dashboard as above. The full clean-room harness was not re-run on the tarball
+because its Git precondition is not met by a bare archive.
+
+**Sign-off:** release source frozen at `410b1ee`; archive and checksum recorded
+here and in `$HOME/.hermes/memory-center/RELEASE_VERIFICATION_20261213.md`;
+controlled deployment and code-only rollback are documented in
+`docs/DEPLOYMENT.md`. Subsequent documentation-only commits do not trigger a
+rebuild; the archive need not match documentation-only HEAD. Remaining
+limitations: dashboard restart (operator, deferred); sync unimplemented;
+x86_64/WSL2 untested; retrieval latency 6.7–8.4 s/query. No production writes,
+restart, deploy, publish, sync, or backup restore.
