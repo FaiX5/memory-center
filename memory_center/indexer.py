@@ -318,7 +318,13 @@ class Indexer:
                 if not path.is_file():
                     continue
                 rel = path.relative_to(root).as_posix()
-                if _glob_match(rel, excludes) or _glob_match("/" + rel, excludes):
+                # Archive index cards are the semantic entry point for Hermes
+                # sessions.  Transcripts and sidecars stay excluded so the same
+                # conversation is not embedded twice.
+                archive_card = rel.startswith("Sessions/Hermes/_index/") and rel.endswith(".md")
+                if not archive_card and (
+                    _glob_match(rel, excludes) or _glob_match("/" + rel, excludes)
+                ):
                     continue
                 size = path.stat().st_size
                 if size > max_bytes:

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -131,12 +133,17 @@ CREATE TABLE IF NOT EXISTS archive_jobs (
   last_error TEXT NOT NULL DEFAULT '',
   content_hash TEXT,
   message_count INTEGER NOT NULL DEFAULT 0,
-  last_message_id INTEGER NOT NULL DEFAULT 0
+  last_message_id INTEGER NOT NULL DEFAULT 0,
+  lease_expires_at REAL,
+  lease_token TEXT,
+  last_attempt_at REAL,
+  finished_at REAL
 );
 CREATE TABLE IF NOT EXISTS archive_checkpoint (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   last_session_id TEXT NOT NULL DEFAULT '',
   last_ts REAL NOT NULL DEFAULT 0,
+  last_message_id INTEGER NOT NULL DEFAULT 0,
   updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS archive_index (
@@ -145,15 +152,67 @@ CREATE TABLE IF NOT EXISTS archive_index (
   content_hash TEXT NOT NULL,
   message_count INTEGER NOT NULL DEFAULT 0,
   last_message_id INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL,
+  summary_path TEXT NOT NULL DEFAULT '',
+  summary_hash TEXT NOT NULL DEFAULT '',
+  index_status TEXT NOT NULL DEFAULT 'not_indexed',
+  index_attempts INTEGER NOT NULL DEFAULT 0,
+  indexed_at REAL,
+  last_error TEXT NOT NULL DEFAULT '',
+  index_path TEXT NOT NULL DEFAULT '',
+  index_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS hermes_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
   updated_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_extraction_queue ON extraction_jobs(status, run_after, id);
+CREATE TABLE IF NOT EXISTS hermes_archive_fts (
+  rowid INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  message_id INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  ts REAL NOT NULL,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  path TEXT NOT NULL,
+  is_summary INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(session_id, message_id)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS hermes_archive_fts_fts USING fts5(
+  session_id UNINDEXED,
+  message_id UNINDEXED,
+  role UNINDEXED,
+  ts UNINDEXED,
+  content,
+  content_hash UNINDEXED,
+  path UNINDEXED,
+  is_summary UNINDEXED,
+  tokenize='unicode61'
+);
 CREATE INDEX IF NOT EXISTS idx_archive_queue ON archive_jobs(status, run_after, id);
+CREATE INDEX IF NOT EXISTS idx_archive_job_lease ON archive_jobs(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_extraction_queue ON extraction_jobs(status, run_after, id);
 CREATE INDEX IF NOT EXISTS idx_extraction_results_job ON extraction_results(job_id);
 CREATE INDEX IF NOT EXISTS idx_versions_memory ON versions(memory_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_action ON events(action, ts);
 CREATE INDEX IF NOT EXISTS idx_events_memory ON events(memory_id);
 """
+
+
+def _fts_terms(query: str) -> list[str]:
+    """Turn a user query into safe FTS5 quoted terms (bounded, lexical)."""
+    tokens = [str(t).lower() for t in re.findall(r"\w+", str(query or ""), flags=re.UNICODE)]
+    seen: set[str] = set()
+    out: list[str] = []
+    for token in tokens:
+        if len(token) < 3 or token in seen:
+            continue
+        seen.add(token)
+        out.append(token)
+        if len(out) >= 12:
+            break
+    return out
 
 
 class Ledger:
@@ -171,8 +230,44 @@ class Ledger:
         conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.executescript(SCHEMA)
+        self._ensure_columns(conn)
         self._conn = conn
         return conn
+
+    @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection) -> None:
+        """Add columns used by the archive queue/index to older ledgers.
+
+        The ledger remains the only database; these are additive schema
+        migrations for the same file, never a new database.
+        """
+        additions = {
+            "archive_jobs": {
+                "lease_expires_at": "REAL",
+                "lease_token": "TEXT",
+                "last_attempt_at": "REAL",
+                "finished_at": "REAL",
+            },
+            "archive_index": {
+                "summary_path": "TEXT NOT NULL DEFAULT ''",
+                "summary_hash": "TEXT NOT NULL DEFAULT ''",
+                "index_status": "TEXT NOT NULL DEFAULT 'not_indexed'",
+                "index_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "indexed_at": "REAL",
+                "last_error": "TEXT NOT NULL DEFAULT ''",
+                "index_path": "TEXT NOT NULL DEFAULT ''",
+                "index_hash": "TEXT NOT NULL DEFAULT ''",
+            },
+            "archive_checkpoint": {
+                "last_message_id": "INTEGER NOT NULL DEFAULT 0",
+            },
+        }
+        for table, columns in additions.items():
+            existing = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column, ddl in columns.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        conn.commit()
 
     def close(self) -> None:
         if self._conn is not None:
@@ -503,23 +598,72 @@ class Ledger:
         message_count: int = 0,
         last_message_id: int = 0,
     ) -> dict[str, Any]:
+        """Insert or refresh a per-session archive job without resetting a lease.
+
+        A job that is currently running is left alone: the worker will see the
+        newer message_count/last_message_id on its next pass.  Finished or
+        queued jobs are rescheduled immediately, so duplicate calls do not
+        queue duplicates.
+        """
         conn = self.connect()
         now = time.time()
         conn.execute(
             "INSERT INTO archive_jobs(session_id, status, attempts, run_after, updated_at, content_hash,"
             " message_count, last_message_id) VALUES(?,'pending',0,0,?,?,?,?)"
-            " ON CONFLICT(session_id) DO UPDATE SET status='pending', run_after=0,"
+            " ON CONFLICT(session_id) DO UPDATE SET"
+            " status=CASE WHEN archive_jobs.status='running' THEN 'running' ELSE 'pending' END,"
+            " run_after=CASE WHEN archive_jobs.status='running' THEN archive_jobs.run_after ELSE 0 END,"
             " content_hash=COALESCE(NULLIF(excluded.content_hash,''), archive_jobs.content_hash),"
-            " message_count=excluded.message_count, last_message_id=excluded.last_message_id",
+            " message_count=excluded.message_count, last_message_id=excluded.last_message_id,"
+            " updated_at=excluded.updated_at",
             (session_id, now, content_hash, int(message_count), int(last_message_id)),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM archive_jobs WHERE session_id=?", (session_id,)).fetchone()
         return {"ok": True, "job": dict(row) if row else None}
 
-    def next_archive_job(self, worker: str, now: float | None = None, limit: int = 1) -> dict[str, Any] | None:
+    def reclaim_stale_archive_jobs(
+        self,
+        now: float | None = None,
+        _lease_seconds: float = 180.0,
+    ) -> int:
+        """Return orphaned running leases to the pending queue.
+
+        A worker that dies between claiming and finishing leaves a running row;
+        this reclaims it once its lease expiry has passed so a restart or a later
+        drain can pick the session up.  Lease expiry is a recovery mechanism, not
+        a reason to delete archive work.  ``_lease_seconds`` is retained for API
+        compatibility; the decision uses the row's ``lease_expires_at``.
+        """
         conn = self.connect()
         now = time.time() if now is None else float(now)
+        cutoff = now
+        cur = conn.execute(
+            "UPDATE archive_jobs SET status='pending', run_after=?, worker=NULL, lease_token=NULL,"
+            " lease_expires_at=NULL, last_error='lease expired', updated_at=?"
+            " WHERE status='running' AND (lease_expires_at IS NULL OR lease_expires_at < ?)",
+            (now, now, cutoff),
+        )
+        conn.commit()
+        return int(cur.rowcount)
+
+    def next_archive_job(
+        self,
+        worker: str,
+        now: float | None = None,
+        limit: int = 1,
+        lease_seconds: float = 180.0,
+    ) -> dict[str, Any] | None:
+        """Claim one pending job with a fresh lease token.
+
+        The claim is conditional on the row still being pending, so two workers
+        cannot take the same session.  The returned row carries the token the
+        worker must present when finishing.
+        """
+        conn = self.connect()
+        now = time.time() if now is None else float(now)
+        lease_seconds = max(1.0, float(lease_seconds))
+        self.reclaim_stale_archive_jobs(now, lease_seconds)
         row = conn.execute(
             "SELECT * FROM archive_jobs WHERE status='pending' AND run_after<=? "
             "ORDER BY run_after, id LIMIT ?",
@@ -528,34 +672,94 @@ class Ledger:
         if row is None:
             return None
         job_id = int(row["id"])
-        conn.execute(
-            "UPDATE archive_jobs SET status='running', worker=?, started_at=?, updated_at=? WHERE id=?",
-            (worker, now, now, job_id),
+        token = uuid.uuid4().hex
+        cur = conn.execute(
+            "UPDATE archive_jobs SET status='running', worker=?, started_at=?, last_attempt_at=?,"
+            " attempts=attempts+1, lease_token=?, lease_expires_at=?, updated_at=?"
+            " WHERE id=? AND status='pending'",
+            (worker, now, now, token, now + lease_seconds, now, job_id),
         )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return None
         conn.commit()
         row = conn.execute("SELECT * FROM archive_jobs WHERE id=?", (job_id,)).fetchone()
-        return dict(row) if row else None
+        result = dict(row) if row else None
+        if result is not None:
+            result["lease_token"] = token
+        return result
 
-    def finish_archive_job(self, job_id: int, *, status: str, error: str = "") -> None:
+    def finish_archive_job(
+        self,
+        job_id: int,
+        *,
+        status: str,
+        error: str = "",
+        lease_token: str | None = None,
+        run_after: float | None = None,
+    ) -> None:
+        """Finish or defer a job, optionally guarded by its lease token.
+
+        A stale worker cannot overwrite a job that another worker has reclaimed;
+        if the token does not match the update is a no-op.  Deferred jobs use
+        ``run_after`` for bounded retry backoff.
+        """
         conn = self.connect()
-        conn.execute(
-            "UPDATE archive_jobs SET status=?, last_error=?, updated_at=? WHERE id=?",
-            (status, error[:1000], time.time(), int(job_id)),
-        )
+        now = time.time()
+        if lease_token is not None:
+            cur = conn.execute(
+                "UPDATE archive_jobs SET status=?, last_error=?, updated_at=?, lease_token=NULL,"
+                " lease_expires_at=NULL, finished_at=?, run_after=COALESCE(?, run_after)"
+                " WHERE id=? AND lease_token=?",
+                (
+                    status,
+                    error[:1000],
+                    now,
+                    now if status != "pending" else None,
+                    run_after,
+                    int(job_id),
+                    lease_token,
+                ),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE archive_jobs SET status=?, last_error=?, updated_at=?, lease_token=NULL,"
+                " lease_expires_at=NULL, finished_at=?, run_after=COALESCE(?, run_after)"
+                " WHERE id=?",
+                (
+                    status,
+                    error[:1000],
+                    now,
+                    now if status != "pending" else None,
+                    run_after,
+                    int(job_id),
+                ),
+            )
         conn.commit()
+        if cur.rowcount != 1:
+            # The lease was reclaimed; leave the new owner's row untouched.
+            return
 
     def archive_checkpoint_row(self) -> dict[str, Any] | None:
         conn = self.connect()
         row = conn.execute("SELECT * FROM archive_checkpoint WHERE id=1").fetchone()
         return dict(row) if row else None
 
-    def set_archive_checkpoint(self, last_session_id: str, last_ts: float) -> None:
+    def set_archive_checkpoint(
+        self,
+        last_session_id: str,
+        last_ts: float,
+        last_message_id: int = 0,
+    ) -> None:
         conn = self.connect()
         conn.execute(
-            "INSERT INTO archive_checkpoint(id, last_session_id, last_ts, updated_at) VALUES(1,?,?,?)"
+            "INSERT INTO archive_checkpoint(id, last_session_id, last_ts, last_message_id, updated_at)"
+            " VALUES(1,?,?,?,?)"
             " ON CONFLICT(id) DO UPDATE SET last_session_id=excluded.last_session_id,"
-            " last_ts=MAX(last_ts, excluded.last_ts), updated_at=excluded.updated_at",
-            (last_session_id, float(last_ts), time.time()),
+            " last_ts=MAX(last_ts, excluded.last_ts),"
+            " last_message_id=MAX(last_message_id, excluded.last_message_id),"
+            " updated_at=excluded.updated_at",
+            (last_session_id, float(last_ts), int(last_message_id), time.time()),
         )
         conn.commit()
 
@@ -572,17 +776,248 @@ class Ledger:
         content_hash: str,
         message_count: int,
         last_message_id: int,
+        summary_path: str | None = None,
+        summary_hash: str | None = None,
+        index_status: str | None = None,
+        index_attempts: int | None = None,
+        indexed_at: float | None = None,
+        last_error: str | None = None,
+        index_path: str | None = None,
+        index_hash: str | None = None,
     ) -> None:
         conn = self.connect()
         conn.execute(
-            "INSERT INTO archive_index(session_id, path, content_hash, message_count, last_message_id, updated_at)"
-            " VALUES(?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET"
+            "INSERT INTO archive_index(session_id, path, content_hash, message_count, last_message_id,"
+            " updated_at, summary_path, summary_hash, index_status, index_attempts, indexed_at, last_error,"
+            " index_path, index_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(session_id) DO UPDATE SET"
             " path=excluded.path, content_hash=excluded.content_hash,"
             " message_count=excluded.message_count, last_message_id=excluded.last_message_id,"
-            " updated_at=excluded.updated_at",
-            (session_id, path, content_hash, int(message_count), int(last_message_id), time.time()),
+            " updated_at=excluded.updated_at,"
+            " summary_path=COALESCE(excluded.summary_path, archive_index.summary_path),"
+            " summary_hash=COALESCE(excluded.summary_hash, archive_index.summary_hash),"
+            " index_status=COALESCE(excluded.index_status, archive_index.index_status),"
+            " index_attempts=excluded.index_attempts, indexed_at=COALESCE(excluded.indexed_at, archive_index.indexed_at),"
+            " last_error=COALESCE(excluded.last_error, archive_index.last_error),"
+            " index_path=COALESCE(excluded.index_path, archive_index.index_path),"
+            " index_hash=COALESCE(excluded.index_hash, archive_index.index_hash)",
+            (
+                session_id,
+                path,
+                content_hash,
+                int(message_count),
+                int(last_message_id),
+                time.time(),
+                summary_path or "",
+                summary_hash or "",
+                index_status or "not_indexed",
+                int(index_attempts or 0),
+                indexed_at,
+                last_error or "",
+                index_path or "",
+                index_hash or "",
+            ),
         )
         conn.commit()
+
+    def set_index_status(
+        self,
+        session_id: str,
+        *,
+        status: str,
+        attempts: int | None = None,
+        indexed_at: float | None = None,
+        error: str | None = None,
+    ) -> None:
+        conn = self.connect()
+        conn.execute(
+            "UPDATE archive_index SET index_status=?, index_attempts=COALESCE(?, index_attempts),"
+            " indexed_at=COALESCE(?, indexed_at), last_error=COALESCE(?, last_error) WHERE session_id=?",
+            (
+                status,
+                attempts,
+                indexed_at,
+                error,
+                session_id,
+            ),
+        )
+        conn.commit()
+
+    # -- archive FTS / metadata ------------------------------------------
+    def _delete_fts_rows(self, conn: sqlite3.Connection, session_id: str, message_ids: Iterable[int]) -> None:
+        ids = [int(v) for v in message_ids]
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"DELETE FROM hermes_archive_fts_fts WHERE rowid IN "
+            f"(SELECT rowid FROM hermes_archive_fts WHERE session_id=? AND message_id IN ({placeholders}))",
+            (session_id, *ids),
+        )
+        conn.execute(
+            f"DELETE FROM hermes_archive_fts WHERE session_id=? AND message_id IN ({placeholders})",
+            (session_id, *ids),
+        )
+
+    def archive_fts_replace_session(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        """Replace the FTS rows for one session.
+
+        ``messages`` are the canonical transcript records with at least
+        ``message_id``, ``role``, ``ts``, ``content``, ``content_hash`` and
+        ``path``.  Summaries are included with ``is_summary=1`` so historical
+        retrieval can see compression summaries separately.
+        """
+        conn = self.connect()
+        try:
+            conn.execute("DELETE FROM hermes_archive_fts_fts WHERE rowid IN "
+                         "(SELECT rowid FROM hermes_archive_fts WHERE session_id=?)", (session_id,))
+            conn.execute("DELETE FROM hermes_archive_fts WHERE session_id=?", (session_id,))
+            for item in messages:
+                cur = conn.execute(
+                    "INSERT INTO hermes_archive_fts(session_id, message_id, role, ts, content,"
+                    " content_hash, path, is_summary) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        session_id,
+                        int(item["message_id"]),
+                        str(item.get("role") or ""),
+                        float(item.get("ts") or 0.0),
+                        str(item.get("content") or ""),
+                        str(item.get("content_hash") or ""),
+                        str(item.get("path") or ""),
+                        1 if item.get("is_summary") else 0,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO hermes_archive_fts_fts(rowid, session_id, message_id, role, ts, content,"
+                    " content_hash, path, is_summary) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        int(cur.lastrowid),
+                        session_id,
+                        int(item["message_id"]),
+                        str(item.get("role") or ""),
+                        float(item.get("ts") or 0.0),
+                        str(item.get("content") or ""),
+                        str(item.get("content_hash") or ""),
+                        str(item.get("path") or ""),
+                        1 if item.get("is_summary") else 0,
+                    ),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def archive_fts_upsert_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        """Insert/update FTS rows for a small batch of newly archived messages."""
+        if not messages:
+            return
+        conn = self.connect()
+        try:
+            self._delete_fts_rows(conn, session_id, [int(m["message_id"]) for m in messages])
+            for item in messages:
+                cur = conn.execute(
+                    "INSERT INTO hermes_archive_fts(session_id, message_id, role, ts, content,"
+                    " content_hash, path, is_summary) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        session_id,
+                        int(item["message_id"]),
+                        str(item.get("role") or ""),
+                        float(item.get("ts") or 0.0),
+                        str(item.get("content") or ""),
+                        str(item.get("content_hash") or ""),
+                        str(item.get("path") or ""),
+                        1 if item.get("is_summary") else 0,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO hermes_archive_fts_fts(rowid, session_id, message_id, role, ts, content,"
+                    " content_hash, path, is_summary) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        int(cur.lastrowid),
+                        session_id,
+                        int(item["message_id"]),
+                        str(item.get("role") or ""),
+                        float(item.get("ts") or 0.0),
+                        str(item.get("content") or ""),
+                        str(item.get("content_hash") or ""),
+                        str(item.get("path") or ""),
+                        1 if item.get("is_summary") else 0,
+                    ),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def archive_fts_search(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        max_sessions: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Lexical search over archived user/assistant text and summaries.
+
+        FTS5 is the index; results are capped by session so one chatty session
+        cannot fill the whole result set.  Snippets are returned, not full
+        message bodies, to keep the retrieval payload small.
+        """
+        terms = _fts_terms(query)
+        if not terms:
+            return []
+        conn = self.connect()
+        match = " OR ".join(f'"{term}"' for term in terms[:12])
+        rows = conn.execute(
+            "SELECT rowid, session_id, message_id, role, ts, content_hash, path, is_summary,"
+            " snippet(hermes_archive_fts_fts, 4, '', '', '…', 24) AS snippet,"
+            " bm25(hermes_archive_fts_fts) AS score"
+            " FROM hermes_archive_fts_fts"
+            " WHERE hermes_archive_fts_fts MATCH ?"
+            " ORDER BY bm25(hermes_archive_fts_fts) LIMIT ?",
+            (match, max(int(limit) * 10, int(limit))),
+        ).fetchall()
+        seen_sessions: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            session_id = str(row["session_id"])
+            if max_sessions is not None and session_id in seen_sessions:
+                continue
+            seen_sessions.add(session_id)
+            out.append(
+                {
+                    "session_id": session_id,
+                    "message_id": int(row["message_id"]),
+                    "role": str(row["role"]),
+                    "ts": float(row["ts"]),
+                    "content_hash": str(row["content_hash"]),
+                    "path": str(row["path"]),
+                    "is_summary": bool(row["is_summary"]),
+                    "snippet": str(row["snippet"] or ""),
+                    "score": float(row["score"] or 0.0),
+                }
+            )
+            if max_sessions is not None and len(seen_sessions) >= int(max_sessions):
+                break
+        return out
+
+    def set_archive_meta(self, key: str, value: Any) -> None:
+        conn = self.connect()
+        conn.execute(
+            "INSERT INTO hermes_meta(key, value, updated_at) VALUES(?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (str(key), json.dumps(value, ensure_ascii=False, default=str), time.time()),
+        )
+        conn.commit()
+
+    def get_archive_meta(self, key: str, default: Any = None) -> Any:
+        conn = self.connect()
+        row = conn.execute("SELECT value FROM hermes_meta WHERE key=?", (str(key),)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except (TypeError, ValueError):
+            return row["value"]
 
     # -- reads -------------------------------------------------------------
     def latest_version(self, memory_id: str) -> dict[str, Any] | None:
