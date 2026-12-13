@@ -1031,3 +1031,38 @@ or Hermes core were modified; no restart.
 - Production unchanged: `session_archive.enabled: false`, archive worker disabled, `history_search.fallback.enabled: false`; no config edit, restart, deploy or memory/archive write. Gateway active, MainPID 609625, started 2026-12-13 18:39:41, NRestarts=1; dashboard PID 1428 since 2026-12-12 14:18:46 (loaded code stale, separate).
 - Remaining mandatory (outside this plugin, untouched): dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault; recorded in root section 10.
 - Stop: production activation/rollback instructions are in 16.2; awaiting operator approval. Do not activate, restart or deploy without approval. The 6F.4 code is committed, but production remains disabled.
+
+### 16.4 — 6F.5 production activation configuration, rollback checkpoint and operator restart handoff (2026-12-13)
+
+**Status: operator approved 6F.5; production configuration activated in `config.yaml` with a timestamped backup; gateway NOT restarted; backfill and live verification NOT started; awaiting operator restart/confirmation. Code checkpoints preserved: `02fa7cf` (code), `acef8ac` (docs). This section is recorded by the next docs-only checkpoint commit.**
+
+**Production configuration change (after approval):**
+- Backup: `/home/admin/.hermes/backups/config.yaml.pre-6f5-20261213T175620Z` (SHA256 `52890e28d94b8bf9c790905d2eb1f0d56aa4acd80d9c4a723e038d86a815bbf5`). Current `config.yaml` SHA256 `dd920083bf0ed5a41aadafa4b4ac978239839276cae9fdcaea8fc387ac02e2bc`; 9,827 bytes.
+- Semantic diff backup vs current: exactly three additions under `plugins.entries.memory_center.settings`: `automatic_extraction`, `history_search`, `session_archive`. No other key, path, section, version or unrelated value changed.
+- Effective values (loaded through the plugin `Config`):
+  - `automatic_extraction`: enabled true, worker_enabled true; `state_db` `@hermes@/state.db`, poll 2 s, batch 1, debounce 2 s, defer 60 s, lease 120 s, max attempts 5, max pending 500, max facts 3, min confidence 0.55, auto-write confidence 0.7. Entity-aware merging is in the pipeline: `_process_job` calls `merge_fact(cfg, fact, worker="extraction")` (`memory_center/extraction.py:830-833`; `memory_center/merge.py:693`); there is no separate merge flag. This is the validated 6F.1/6F.2 behavior.
+  - `session_archive`: enabled true; worker enabled true (poll 5 s, max 2 sessions/run, 20 s/run, lease 180 s, heartbeat 15 s, idle 0 s); `index.worker_enabled: false` and `indexer.worker_enabled: false` by the validated 6F.4/6F.5 design (archive writes upserts transcript/summary/card paths; lookups lazy-ensure; the main vault indexer is separate and already true). Root `Sessions/Hermes`, archive `Archive`, index `_index`, summary suffix `.summaries.md`, `include_tool_output: false`, `max_files_per_run: 20`, manifest under `@hermes@/memory-center/sessions-index.json` (the `indexer` manifest is expanded to `/home/admin/.hermes/memory-center/sessions-index.json`), `state_db` `@hermes@/state.db`, dimensions 512, `max_file_mb: 20`, `max_retries: 5`, exclude globs including `**/Sessions/Hermes/**`.
+  - `history_search`: enabled true; `max_results: 10`, `max_chars_per_result: 1200`, `include_transcripts: true`; fallback enabled true, `max_results: 2`, `max_chars_per_result: 800`, `include_transcripts: true`. Bounded; no full-history scan on ordinary conversations.
+  - Main background indexing: `indexer.worker_enabled: true` (pre-existing production value; the 16.2 line about `indexer.worker_enabled: false` referred to the session archive indexer, not the main vault indexer), and `write.index_after_write: false` (pre-existing). The session archive index workers are intentionally false; enabling them would be an additional unvalidated setting, not part of 6F.4/6F.5. I did not enable them.
+- The 6F.4 harness uses these same toggles; no isolated benchmarks were repeated for 6F.5.
+
+**Code-only rollback checkpoint:**
+- Tag `pre-6f4-rollback` -> `673a919` (pre-6F.4 clean commit); tag `6f4-code` -> `02fa7cf`; tag `6f4-docs` -> `acef8ac`; original tags/checkpoints preserved.
+- `/home/admin/.hermes/backups/memory-center-6f4-code.patch` (21,213 bytes; SHA256 `13502b4ad66fac8d521fce4e1ac3dc6e4262f7168c0e4be7b0b929773f149691`): `git format-patch 673a919..02fa7cf -- memory_center/transcript_index.py memory_center/archival.py memory_center/tools.py`; 3 files, +400/−25; `git apply --reverse --check` PASS. This excludes HANDOVER docs, so it is code-only.
+- Code-only rollback options: `git revert 02fa7cf` (or reset to `pre-6f4-rollback` with approval), then restart; or apply/reverse the patch. Data retention: existing `Sessions/Hermes/` archives/index remain; do not delete without explicit approval. Config rollback: restore the timestamped backup or disable the three sections; restart; archives/index remain. No production data deletion.
+
+**Operator gateway restart commands (not executed by this session):**
+```
+# from a separate SSH terminal, as admin
+systemctl --user restart hermes-gateway.service
+sleep 2
+systemctl --user status hermes-gateway.service --no-pager
+systemctl --user show hermes-gateway.service -p MainPID -p ExecMainStartTimestamp -p NRestarts -p ActiveState -p SubState
+journalctl --user -u hermes-gateway.service -n 80 --no-pager
+```
+- If the user session lacks the systemd user bus, export first: `export XDG_RUNTIME_DIR=/run/user/$(id -u)` and `export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus`.
+- Do not use `hermes-gateway-restart5.service` or the failed transient restart script; it is a stale leftover (203/EXEC) and never restarted the gateway.
+- Verify: MainPID changed, ExecMainStartTimestamp new, NRestarts >= 1 or stable, active/running, log has no traceback; `hermes config get` shows the three sections effective; smoke a new session archival plus a bounded history query. The dashboard is separate (`systemctl --user restart hermes-dashboard.service` if needed) and also gated; it is not part of this restart.
+- After the operator confirms, the next step is gradual backfill of existing conversations into `Sessions/Hermes/`, then live verification of automatic archival/indexing, ordinary memory saving/enrichment/fresh-session retrieval, stable memory IDs from the gateway, credential redaction in archives/historical retrieval, and CPU/RAM/latency monitoring during backfill. None of that has been started; this section is the handoff before the operator restart.
+
+**Production state:** gateway still the old process (MainPID 609625, started 2026-12-13 18:39:41, NRestarts=1); config now has the new effective flags; no gateway restart, no deploy, no backfill, no live memory/archive write, no external publish. The three remaining mandatory requirements (dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault) remain untouched and recorded in root section 10.
