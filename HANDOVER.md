@@ -1018,3 +1018,16 @@ or Hermes core were modified; no restart.
 - Gateway restart blocker diagnosed: `hermes-gateway-restart5.service` is a leftover transient `systemd-run` unit that failed on 2026-12-12 16:50:53 with status 203/EXEC because its ExecStart script `/home/admin/.hermes/cache/scratch/restart_gateway_kill2.sh` was missing/not executable; it never restarted the gateway. The main gateway is healthy: active, MainPID 609625, started 2026-12-13 18:39:41, NRestarts=1, ~3 h uptime. Correct procedure after approval: from a separate shell, `systemctl --user restart hermes-gateway.service`, then verify MainPID/ExecMainStartTimestamp and loaded hashes; do not retry the stale transient unit as-is. If a scripted restart is needed, use `systemd-run --user --unit=... /bin/bash /path/script` or `chmod +x` the script. The 429 rate-limit and Telegram IPv4 warnings in the log are unrelated to the restart blocker.
 - Remaining mandatory (outside this plugin, untouched): dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault. They remain recorded in root section 10; no changes made.
 - Stop: no production activation, config edit, restart, deploy or new feature. The 6F.4 code checkpoint is committed below; production remains disabled and gated for operator approval.
+
+---
+
+### 16.3 — 6F.4 commit checkpoint (2026-12-13)
+
+**Status: 6F.4 code checkpoint committed; production still disabled and not activated/restarted. Validated code commit: `02fa7cf` (code + 16.2), parent `673a919`. This section is recorded by a docs-only checkpoint commit.**
+
+- Commit `02fa7cf` — `feat(memory-center): add transcript index, archival watermark and backlog drain (6F.4)`. Files: `memory_center/transcript_index.py` (new; 301 lines by wc, 302 insertions in the commit), `memory_center/archival.py` (+106/−26), `memory_center/tools.py` (+17), `HANDOVER.md` (16.1 + 16.2). 470 insertions, 26 deletions.
+- The commit contains the exact tree that passed: full suite 85/85 (runs 2 and 3; first run 5 transient merge failures, rerun green, merge file 18/18, clean checkout 85/85), focused 6F.3 45/45, perf harness PASS, drain PASS (201/40,008, backlog 181, 10 cycles, coverage exact, delta 202/202, fast path 0/0), retrieval PASS (606 files, cold 2.01 s, warm medians 72.17–183.84 ms, exact parity). No code change after those runs; the only later change is this documentation checkpoint.
+- `git status --short` clean; HEAD will be this docs checkpoint after the commit; no stashes, no newer branches. The 16.1 statement that the work was uncommitted is superseded by `02fa7cf`.
+- Production unchanged: `session_archive.enabled: false`, archive worker disabled, `history_search.fallback.enabled: false`; no config edit, restart, deploy or memory/archive write. Gateway active, MainPID 609625, started 2026-12-13 18:39:41, NRestarts=1; dashboard PID 1428 since 2026-12-12 14:18:46 (loaded code stale, separate).
+- Remaining mandatory (outside this plugin, untouched): dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault; recorded in root section 10.
+- Stop: production activation/rollback instructions are in 16.2; awaiting operator approval. Do not activate, restart or deploy without approval. The 6F.4 code is committed, but production remains disabled.
