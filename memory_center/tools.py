@@ -456,6 +456,7 @@ def memory_write(
     confidence: float = 0.8,
     tags: Iterable[str] | None = None,
     memory_id: str | None = None,
+    merge: bool = False,
 ) -> dict[str, Any]:
     if memory_type not in vault._WRITE_TYPES:
         return {"ok": False, "error": f"unsupported type {memory_type!r}; allowed: {sorted(vault._WRITE_TYPES)}"}
@@ -465,7 +466,40 @@ def memory_write(
         return {"ok": False, "error": "title is required"}
     if not body:
         return {"ok": False, "error": "body is required"}
-    memory_id = (memory_id or "").strip() or "mc_" + vault.sha256_text(f"{source}\n{title}\n{body}")[:16]
+    requested_id = (memory_id or "").strip()
+    memory_id = requested_id or "mc_" + vault.sha256_text(f"{source}\n{title}\n{body}")[:16]
+    if merge:
+        # Explicit opt-in to the same entity-resolution/enrichment engine the
+        # extraction worker uses.  Without this flag the original contract is
+        # unchanged: a different body for an existing memory_id is refused.
+        from . import merge as merge_mod
+
+        if requested_id and os.path.exists(cfg.note_path(requested_id)):
+            return merge_mod.enrich_note(
+                cfg,
+                requested_id,
+                body,
+                reason="explicit write merge",
+                actor="explicit_write",
+            )
+        if not requested_id:
+            facts = merge_mod._facts_from_enrich_body(body, title)
+            if facts:
+                note, candidates, reason = merge_mod._resolve_entity(cfg, title)
+                if note is not None:
+                    if len(candidates) > 1:
+                        return {
+                            "ok": False,
+                            "error": f"entity is ambiguous ({reason}); pass memory_id or merge=false",
+                            "candidates": [cand.memory_id for cand in candidates[:5]],
+                        }
+                    return merge_mod.enrich_note(
+                        cfg,
+                        note.memory_id,
+                        body,
+                        reason="explicit write merge",
+                        actor="explicit_write",
+                    )
     return _write_new_note(
         cfg,
         memory_id=memory_id,
@@ -491,9 +525,35 @@ def memory_update(
     project: str | None = None,
     confidence: float | None = None,
     reason: str = "correction",
+    merge: bool = False,
 ) -> dict[str, Any]:
     if not cfg.write.get("allow_update", True):
         return {"ok": False, "error": "updates are disabled by configuration"}
+    if merge:
+        # Explicit opt-in: add/update facts inside the existing note instead of
+        # replacing the body.  The expected_hash still guards against a
+        # concurrent edit, and the per-note lock makes check-and-merge atomic.
+        from . import merge as merge_mod
+
+        if not expected_hash:
+            return {"ok": False, "error": "expected_hash is required when merge=True"}
+        if not body:
+            return {"ok": False, "error": "body is required when merge=True"}
+        result = merge_mod.enrich_note(
+            cfg,
+            memory_id,
+            body,
+            reason=reason or "explicit update merge",
+            as_correction=True,
+            expected_hash=expected_hash,
+            actor="explicit_update",
+        )
+        if not result.get("ok"):
+            return result
+        result["ok"] = True
+        result["updated"] = True
+        result["old_hash"] = expected_hash
+        return result
     path = cfg.note_path(memory_id)
     if not os.path.exists(path):
         return {"ok": False, "error": "memory not found", "memory_id": memory_id}
@@ -989,6 +1049,7 @@ def memory_write_tool(
     confidence: float = 0.8,
     tags: list[str] | None = None,
     memory_id: str | None = None,
+    merge: bool = False,
 ) -> dict[str, Any]:
     return memory_write(
         cfg,
@@ -1000,6 +1061,7 @@ def memory_write_tool(
         confidence=confidence,
         tags=tags or [],
         memory_id=memory_id,
+        merge=merge,
     )
 
 
@@ -1013,6 +1075,7 @@ def memory_update_tool(
     project: str | None = None,
     confidence: float | None = None,
     reason: str = "correction",
+    merge: bool = False,
 ) -> dict[str, Any]:
     return memory_update(
         cfg,
@@ -1024,6 +1087,7 @@ def memory_update_tool(
         project=project,
         confidence=confidence,
         reason=reason,
+        merge=merge,
     )
 
 
@@ -1164,6 +1228,7 @@ def memory_write_handler(
     confidence: float = 0.8,
     tags: list[str] | None = None,
     memory_id: str = "",
+    merge: bool = False,
 ) -> dict[str, Any]:
     return memory_write_tool(
         _cfg(),
@@ -1175,6 +1240,7 @@ def memory_write_handler(
         confidence=confidence,
         tags=tags or [],
         memory_id=memory_id or None,
+        merge=merge,
     )
 
 
@@ -1187,6 +1253,7 @@ def memory_update_handler(
     project: str | None = None,
     confidence: float | None = None,
     reason: str = "correction",
+    merge: bool = False,
 ) -> dict[str, Any]:
     return memory_update_tool(
         _cfg(),
@@ -1198,6 +1265,7 @@ def memory_update_handler(
         project=project,
         confidence=confidence,
         reason=reason,
+        merge=merge,
     )
 
 
@@ -1295,6 +1363,7 @@ def register_tools(ctx) -> None:
             "confidence": {"type": "number"},
             "tags": {"type": "array", "items": {"type": "string"}},
             "memory_id": {"type": "string", "description": "Optional stable id"},
+            "merge": {"type": "boolean", "default": False, "description": "If true, merge extractable facts into an existing entity/note instead of creating a duplicate. Requires extractable facts; conflicting facts are quarantined."},
         },
         ["memory_type", "title", "body"],
     )
@@ -1312,6 +1381,7 @@ def register_tools(ctx) -> None:
             "project": {"type": "string"},
             "confidence": {"type": "number"},
             "reason": {"type": "string"},
+            "merge": {"type": "boolean", "default": False, "description": "If true, merge extractable facts into the note instead of replacing the body. expected_hash is required; conflicting facts are quarantined."},
         },
         ["memory_id"],
     )

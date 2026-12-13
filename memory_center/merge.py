@@ -19,16 +19,17 @@ import json
 import os
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import tools
 from .config import Config
-from .extraction import Fact, _iso, _norm, _slug
+from .extraction import Fact, _iso, _norm, _slug, extract_facts
 from .ledger import Ledger
 from .projects import list_projects
 from .types import Note
-from .vault import build_note, content_hash, iter_notes, read_note, write_note
+from .vault import build_note, content_hash, iter_notes, note_lock, read_note, write_note
 
 _FACT_HEADER = "## Facts"
 _SAFE_WORDS = {
@@ -168,11 +169,16 @@ def _load_entities(cfg: Config) -> list[Note]:
     except Exception:
         pass
     # Project rows are first-class entities for project/technical facts.
+    # A note with the same title is the content authority and wins: a stale
+    # project row must not create a second, ambiguous candidate.
+    note_titles = {_norm(note.title) for note in notes}
     try:
         data = list_projects(cfg.projects_db)
         for project in data.get("projects", []) or []:
             title = str(project.get("name") or "")
             if not title:
+                continue
+            if _norm(title) in note_titles:
                 continue
             summary = str(project.get("summary") or "")
             body = f"Project: {title}\n\n{summary}".strip()
@@ -240,9 +246,17 @@ def _resolve_entity(
         return None, [], "no matching entity"
     candidates.sort(key=lambda item: (-item[0], item[1].memory_id))
     best_score, best = candidates[0]
-    tied = [note for score, note in candidates if score >= 0.7 and note.memory_id != best.memory_id]
-    if tied:
-        return None, tied[:5], "ambiguous entity"
+    # An exact title match is decisive: "Taurus" must not be quarantined just
+    # because a similar "Taurus Jr" also exists.  Partial names still require a
+    # clear margin, so two genuinely similar entities stay ambiguous.
+    exact = [note for score, note in candidates if score >= 1.0]
+    if len(exact) == 1:
+        return exact[0], [exact[0]], "resolved"
+    if len(exact) > 1:
+        return None, exact[:5], "ambiguous entity"
+    second_score = candidates[1][0] if len(candidates) > 1 else 0.0
+    if best_score - second_score < 0.25:
+        return None, candidates[:5], "ambiguous entity"
     if best_score < 0.7:
         return None, [best], "weak entity match"
     return best, [best], "resolved"
@@ -539,6 +553,10 @@ def _new_note(
     except Exception as exc:  # noqa: BLE001
         return {"action": "write_failed", "status": "error", "error": str(exc)}
     if not result.get("ok"):
+        if "exists with different content" in str(result.get("error", "")):
+            # Lost the creation race: the stable id now exists.  Merge into it
+            # instead of failing the extraction.
+            return _merge_into_note(cfg, read_note(path), fact)
         return {"action": "write_failed", "status": "error", "error": result.get("error", "memory_write failed")}
     if result.get("created"):
         return {"action": "created", "status": result.get("status", "active"), "memory_id": memory_id, "path": result.get("path")}
@@ -550,6 +568,126 @@ def _new_note(
         "path": result.get("path"),
         "reason": result.get("reason", "already_exists"),
     }
+
+
+def _facts_from_enrich_body(body: str, subject: str) -> list[Fact]:
+    """Parse a body supplied for an explicit merge into facts.
+
+    Either a natural-language message or a pre-formatted ``## Facts`` block is
+    accepted.  Fact lines are used as-is so an explicit update cannot drift
+    through the sentence parser; prose-only bodies fall back to extraction.
+    """
+    body = (body or "").strip()
+    if not body:
+        return []
+    if _has_facts_header(body):
+        _, lines, _ = _split_facts(body)
+        facts: list[Fact] = []
+        for line in lines:
+            item = _parse_fact_line(line)
+            if not item:
+                continue
+            facts.append(
+                Fact(
+                    subject=subject,
+                    predicate="is",
+                    value=item["value"],
+                    key=item["key"],
+                    confidence=0.9,
+                    time_dependent=(_norm(item["key"]) == "age"),
+                    source_msg_id=0,
+                    source_ts=None,
+                    evidence="explicit merge body",
+                )
+            )
+        return facts
+    return extract_facts(body, message_id=0, session_id="explicit_merge", max_facts=20)
+
+
+def enrich_note(
+    cfg: Config,
+    memory_id: str,
+    body: str,
+    *,
+    reason: str = "explicit merge",
+    as_correction: bool = False,
+    expected_hash: str | None = None,
+    actor: str = "explicit",
+) -> dict[str, Any]:
+    """Merge facts from *body* into an existing note without replacing it.
+
+    The stable id, unrelated facts, prose and metadata are preserved; new keys
+    are appended and conflicting keys are quarantined.  ``expected_hash`` is
+    checked inside the per-note lock so a concurrent edit cannot be silently
+    overtaken.  Returns a merge result (action/old_hash/new_hash/version_seq).
+    """
+    path = cfg.note_path(memory_id)
+    if not os.path.exists(path):
+        return {"ok": False, "error": "memory not found", "memory_id": memory_id}
+    subject = _norm(read_note(path).title) or memory_id
+    facts = _facts_from_enrich_body(body, subject)
+    if not facts:
+        return {
+            "ok": False,
+            "error": "body contains no extractable facts; use memory_update without merge to replace the body",
+            "memory_id": memory_id,
+        }
+    sensitive = [fact for fact in facts if fact.sensitive]
+    if sensitive:
+        # Never copy the secret into an existing note; quarantine the redacted
+        # fact and leave the note untouched.
+        quarantined = _quarantine(
+            cfg,
+            sensitive[0],
+            reason="sensitive content detected in explicit merge; review in state.db",
+            candidates=[read_note(path)],
+        )
+        return {
+            "ok": True,
+            "action": "quarantined",
+            "status": "quarantined",
+            "memory_id": memory_id,
+            "reason": quarantined.get("reason", "sensitive content detected"),
+            "quarantined": [quarantined],
+        }
+    with note_lock(cfg.memory_root(), memory_id):
+        existing = read_note(path)
+        if expected_hash and existing.content_hash != expected_hash:
+            return {
+                "ok": False,
+                "error": "hash_mismatch",
+                "memory_id": memory_id,
+                "current_hash": existing.content_hash,
+            }
+        results: list[dict[str, Any]] = []
+        for fact in facts:
+            if as_correction:
+                fact = replace(fact, correction=True, old_value=fact.old_value)
+            result = _merge_into_note(cfg, existing, fact)
+            results.append(result)
+            if result.get("action") in {"updated", "no_change"}:
+                existing = read_note(path)
+            elif result.get("action") == "write_failed":
+                return {"ok": False, "action": "write_failed", "memory_id": memory_id, "error": result.get("error")}
+            else:
+                # Quarantined: keep going so independent facts in the same body still land.
+                existing = read_note(path)
+        applied = [r for r in results if r.get("action") in {"updated", "no_change"}]
+        quarantined = [r for r in results if r.get("action") == "quarantined"]
+        if not applied and quarantined:
+            return {
+                "ok": False,
+                "action": "quarantined",
+                "memory_id": memory_id,
+                "reason": quarantined[0].get("reason", "conflicting fact"),
+                "quarantined": quarantined,
+            }
+        merged = dict(applied[-1])
+        merged.update({"ok": True, "memory_id": memory_id, "reason": reason, "actor": actor})
+        if quarantined:
+            merged["partially_merged"] = True
+            merged["quarantined"] = quarantined
+        return merged
 
 
 def merge_fact(cfg: Config, fact: Fact, *, worker: str = "extraction") -> dict[str, Any]:

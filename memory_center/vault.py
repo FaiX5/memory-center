@@ -7,6 +7,8 @@ the tools and to version snapshots under _memory_center/versions.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -181,3 +183,24 @@ def fnmatch_matches(path: str, pattern: str) -> bool:
     import fnmatch
 
     return fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(path, pattern.replace("**/", ""))
+
+@contextlib.contextmanager
+def note_lock(memory_root: str, memory_id: str):
+    """Exclusive advisory lock for one memory note (POSIX, cross-process).
+
+    The vault has no transaction around read-modify-write, so merges and
+    hash-checked updates must serialize per note.  Two processes (extraction
+    worker and an explicit tool call) can otherwise both read the same hash and
+    last-writer-wins, dropping a fact.  Lock files live in the memory directory
+    and never match *.md note globs.
+    """
+    safe = str(memory_id).replace("/", "_").replace("\\", "_")
+    lock_dir = os.path.join(memory_root, ".locks")
+    os.makedirs(lock_dir, exist_ok=True)
+    path = os.path.join(lock_dir, safe + ".lock")
+    with open(path, "a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
