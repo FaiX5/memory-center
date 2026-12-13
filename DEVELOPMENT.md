@@ -233,3 +233,28 @@ development checkpoint.
 - `post_llm_call` enqueues one completed user turn without requiring a `memory_write` tool call; the worker starts only when automatic extraction is enabled.
 - `tests/test_automatic_extraction.py` adds 10 isolated cases; the full suite is 67 tests and passes.
 - No production memory, service restart, gateway test, backup restore, metadata repair, synchronization, or external publish was performed.
+
+## 13. Phase 6F.2 — entity-aware merge and opt-in enrichment (2026-12-13)
+
+**Status: implemented and isolated-validated; full suite 85/85 OK.**
+
+- `memory_center/merge.py` is canonical and committed (590+ lines). External
+  helper `/home/admin/.hermes/cache/scratch/merge-6f2-helper.py` was deleted;
+  `test_no_external_merge_copy_in_repo` guards the rule.
+- Entity resolution: exact title decisive; partial matches need a 0.25 margin
+  and 0.7 best score; ambiguity returns up to 5 candidate ids; duplicate
+  project rows matching a note title are suppressed.
+- `enrich_note` adds facts to the existing note, keeps unrelated facts/metadata,
+  quarantines sensitive content and age regressions, and handles the
+  "exists with different content" creation race by merging into the stable id.
+- `tools.memory_write`/`memory_update` gained opt-in `merge=False` by default;
+  `merge=True` uses the same resolution/enrichment, and
+  `memory_update(merge=True)` requires `expected_hash` + `body`.
+- `vault.note_lock()` serializes per-note read-modify-write with `fcntl.flock`.
+- `tests/test_merge_enrichment.py`: 18 isolated cases covering the full
+  requested matrix (auto+explicit, multi-conversation, multi-attribute,
+  personal/preferences/relationships/projects, similar names, corrections
+  and rollback, duplicates, concurrency/hash consistency, unrelated fields,
+  sensitive filtering, age regression, contract/opt-in, hash consistency).
+- Run with `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
+  -p 'test_*.py'` from the plugin root; the full suite is 85 tests.

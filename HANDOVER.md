@@ -766,4 +766,139 @@ re-tested in 6C.
 - Isolated smoke test with 14 messages (duplicate, age 3→4→5 with versions, species, conflict, age regression, secret, project, preference, mother, casual, Lisbon location): exit 0. Prior to the latest patches the known `Lisbon` gap was confirmed and fixed; the current suite includes it.
 - No production memory written, no production restart, no gateway test, no backup restore, no metadata repair, no synchronization, no external publish.
 
-**Remaining.** 6F.2 `merge.py` exists as an unwired helper and is **not** part of this commit; no `memory_write` path uses it. 6F.3 archival, 6F.4 formal measurement, and 6F.5 deployment preparation are not started. Next: report this checkpoint and wait for approval before wiring entity-aware merging.
+### 14 — 6F.2 start: inspection, consolidation and checkpoint (2026-12-13)
+
+**Checkpoints preserved:** `80e8afc` (6F.1 implementation) and `b1725db`
+(6F.1 validation record) remain in history and are untouched. HEAD before this
+section: `b1725db`.
+
+**Inspection result (important).** No `merge.py` existed in the plugin and no
+`merge.py` existed in Git history at any commit. The implementation existed
+only as an external helper `/home/admin/.hermes/cache/scratch/merge-6f2-helper.py`
+(590 lines, 21,862 bytes, sha256 `e2d55b87…`) plus a stale
+`memory_center/__pycache__/merge.cpython-313.pyc`. The helper was verified to
+be byte-identical in behavior to the compiled artifact: compiling the helper
+and comparing all 28 code objects (names, args, flags, bytecode, constants,
+names, vars) against the pyc produced **0 differing objects**. The pyc source
+mtime (14:47:35) and size (21,862) also match the helper exactly.
+
+**Latent defect found.** `memory_center/extraction.py` lazily imports
+`from .merge import merge_fact` inside `_process_job`, so the 6F.1 worker
+depends on this module. Without `merge.py` in the plugin, all 10
+`tests/test_automatic_extraction.py` cases fail with
+`No module named 'memory_center.merge'`. The helper had never been committed,
+so 6F.1's "isolated validation" was passing against an external file and a
+stale bytecode artifact. This is a packaging defect in 6F.1, not a behavior
+change from the merge code itself.
+
+**Consolidation (commit `9de65ae`).** `memory_center/merge.py` now contains
+the verified implementation (590 lines) in the plugin repository. The external
+helper was deleted after consolidation and before the 6F.2 checkpoint;
+`memory_center/merge.py` is the only copy.
+
+**Validation at this checkpoint.** `py_compile` OK; full hermetic suite
+**67/67 OK**; with `merge.py` temporarily removed,
+`tests/test_automatic_extraction.py` **10/10 fail** (import error), confirming
+the dependency and the fix. No production data, services, gateway or Hermes
+core was touched.
+
+**6F.2 status: not started.** Next: implement/verify entity resolution,
+field-level enrichment, conflict quarantine, explicit-write integration and
+the 12-point validation matrix, then update ARCHITECTURE/DEVELOPMENT/CHANGELOG.
+
+### 15 — 6F.2 implementation and isolated validation (2026-12-13)
+
+**Status: implemented and isolated-validated; 85/85 hermetic tests pass.**
+`automatic_extraction.enabled` remains `false` in the plugin default and the
+production config (`/home/admin/.hermes/config.yaml`) has no override; the
+merge path is opt-in only.
+
+**Commits:** `6784b09` (merge/tools/vault), `94e4534` (tests), `3d2f690` (docs).
+
+**Implementation.**
+- `memory_center/merge.py` (canonical, in repo; external helper deleted):
+  `_load_entities` merges project rows but drops a project whose normalized
+  title matches an existing note; `_resolve_entity` treats a single exact
+  title (`score >= 1.0`) as decisive, requires `best - second >= 0.25` for
+  partial matches, returns "weak entity match" below 0.7, and carries up to
+  5 candidates when ambiguous. `_facts_from_enrich_body` parses explicit
+  `## Facts` blocks (falling back to the extraction parser for prose) and
+  marks `age` time-dependent. `enrich_note` quarantines sensitive facts
+  instead of copying them and returns `ok=True, action="quarantined"` when
+  the whole body is sensitive. `_merge_into_note` absorbs the
+  `exists with different content` race by merging into the stable id.
+- `memory_center/tools.py`: `memory_write(..., merge=False)` and
+  `memory_update(..., merge=False)` preserve the existing contracts; opt-in
+  `merge=True` resolves by title when no id is supplied and enriches when the
+  id exists, returning candidate ids on ambiguity. `memory_update(merge=True)`
+  requires `expected_hash` + `body`; the tool-schema wrappers expose `merge`.
+- `memory_center/vault.py`: `note_lock()` uses `fcntl.flock` on
+  `.locks/<safe_id>.lock` to serialize read-modify-write between the
+  extraction worker and explicit writes.
+- `memory_center/extraction.py` is unchanged; it still lazily imports
+  `merge_fact`, which now shares the same entity resolution.
+
+**Validation — 18 isolated tests (`tests/test_merge_enrichment.py`), all
+passing.**
+1. Automatic then explicit enrichment of the same entity: auto age/species/
+   preferences, explicit merge adds attributes, same stable id, unrelated
+   fields preserved.
+2. Enrichment across conversations: facts from two sessions merge into one
+   entity.
+3. Multiple attributes in one message.
+4. Personal facts, preferences, relationships, projects (sister
+   Ana/Lisbon/nurse; dog Rex/golden retriever; Blue Falcon 830 + Raspberry
+   Pi 4).
+5. Similar names: exact "Taurus" wins over "Taurus Jr"; identical titles are
+   ambiguous and quarantined; no note created for ambiguous resolution.
+6. Corrections/rollback: stale expected hash rejected; old body kept as a
+   version snapshot (`<hash>.md`); replacement merges and keeps the replaced
+   prose.
+7. Duplicate prevention: same title/body maps to the stable id; repeated
+   facts do not create duplicate notes/facts.
+8. Concurrent merges and hash consistency: concurrent explicit updates both
+   land under per-note locks; a stale expected hash is rejected under race.
+9. Preservation of unrelated fields: untouched facts and metadata remain.
+10. Sensitive filtering: secrets are quarantined, never copied into the vault
+    or the note.
+11. Age regression: an older age is quarantined (no silent overwrite); an
+    explicit correction updates the age.
+12. Explicit contract/opt-in: default `memory_write` still refuses different
+    content for an existing id; `merge=True` enriches by title; a body with
+    no facts is rejected with guidance; hash consistency after enrichment.
+
+**Defects found and fixed during validation.**
+- `tools.memory_write` reassigned `memory_id` to the content-derived id
+  before the `if memory_id:` check, so the title-resolution branch was
+  unreachable and `merge=True` created a new note. Fixed with `requested_id`;
+  re-verified.
+- `enrich_note` copied sensitive facts into the existing note; now
+  quarantines them and never writes the secret.
+- Test-only issues (not product defects): version snapshot filenames include
+  `.md` (assertion fixed); the duplicate-prevention test ran after enrichment
+  changed the body, so it was reordered before enrichment; the rollback
+  assertion compared `p.name` with a stem-less hash (`p.stem`).
+
+**Full suite:** `Ran 85 tests in 26.565s`, OK (67 existing + 18 new). The
+6F.1 suite stays 10/10 with `merge.py` and fails without it (confirmed before
+consolidation).
+
+**Checkpointing:** `80e8afc` and `b1725db` untouched; `9de65ae` consolidation,
+`6784b09` code, `94e4534` tests. No production memories, services, gateway
+or Hermes core were modified; no restart.
+
+**Limitations / remaining defects.**
+- Entity resolution is lexical/structural, not semantic/LLM: pronouns and
+  multi-sentence references rely on the extractor's subject propagation;
+  heavily paraphrased aliases may need an explicit id.
+- `memory_write(merge=True)` with an explicit `memory_id` that does not exist
+  creates a new note with that id; ambiguity is only resolved when no id is
+  supplied (or via candidates).
+- A merge body with no extractable facts is rejected (use `memory_update`
+  without `merge` to replace the body) rather than guessing.
+- The lock is advisory `fcntl.flock`; it assumes a local POSIX filesystem
+  (the production vault is local). NFS/network filesystems may not honor it.
+- No native synchronization implementation or distributed/multi-host test;
+  6F.2 deliberately does not duplicate structured memories.
+- No performance/latency benchmark or production-ledger load test; validation
+  is isolated/synthetic. 6F.3 not started.

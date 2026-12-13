@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — Phase 6F.2 (2026-12-13)
+
+### Added
+- `memory_center/merge.py` — canonical, committed entity-aware merge: exact-title-first entity resolution (0.25 margin, 0.7 weak threshold, up to 5 candidates on ambiguity), project de-dup against note titles, `_facts_from_enrich_body` (`## Facts` parsing with `age` as a dated observation), sensitive-fact quarantine, and a fallback that merges into the stable id when a creation race loses.
+- `memory_center/tools.py` — opt-in `merge=False` on `memory_write`/`memory_update`; `merge=True` resolves by title or a supplied id and enriches in place; ambiguous entities return candidate ids; `memory_update(merge=True)` requires `expected_hash` and a body.
+- `memory_center/vault.py` — `note_lock()`, a per-note `fcntl.flock` on `.locks/<safe_id>.lock` serializing extraction and explicit read-modify-write.
+- `tests/test_merge_enrichment.py` — 18 isolated tests covering the 6F.2 matrix: automatic+explicit enrichment, cross-conversation merge, multi-attribute messages, personal facts/preferences/relationships/projects, similar-name disambiguation, corrections/rollback with version snapshots, duplicate prevention, concurrent merges and hash consistency, unrelated-field preservation, sensitive quarantine, age regression quarantine, the default write contract and opt-in behavior.
+
+### Verification
+- Full hermetic suite: **85 tests, OK** (`Ran 85 tests in 26.565s`), including 10/10 6F.1 automatic-extraction tests with `merge.py` present.
+- Manual probes confirmed: explicit `memory_write(merge=True)` enriches the existing entity (not a new note); concurrent explicit writes both land; secrets never reach the vault; older ages quarantine; stale hashes are rejected.
+- External helper `/home/admin/.hermes/cache/scratch/merge-6f2-helper.py` deleted; `test_no_external_merge_copy_in_repo` guards it.
+
+### Known issues / limits
+- Entity resolution is lexical/structural, not semantic/LLM; paraphrased aliases may need an explicit id.
+- `memory_write(merge=True)` with a nonexistent explicit id creates a new note with that id.
+- Merge bodies with no extractable facts are rejected (use `memory_update` without `merge` to replace the body).
+- Advisory lock assumes a local POSIX filesystem; NFS/network filesystems may not honor it.
+- No native synchronization or distributed/multi-host test; no production load or latency benchmark. 6F.3 not started.
+
 ## Unreleased — Phase 6F.1 (2026-12-13)
 
 ### Added

@@ -227,9 +227,52 @@ retrieval latency is high on the Pi.
 
 ## 9. Phase 6F.1 — automatic fact extraction checkpoint (2026-12-13)
 
-**Status: isolated-validated; disabled by default. 6F.2 remains unwired.**
+**Status: isolated-validated; disabled by default. 6F.2 is implemented and
+opt-in; see section 10 for its architecture and section 15 of HANDOVER.md for
+the validation record.**
 
 - `extraction.py` is a separate deterministic pipeline: user-authored text → normalized facts → durable `extraction_jobs` queue → single bounded worker → `merge_fact` into the vault. It never writes `state.db` and never stores raw transcripts; a missing message ID fails the job rather than recording a transcript.
 - `ledger.py` owns queue/checkpoint/result state; `config.py` owns the default budget and disabled gate; `hooks.py` provides the `post_llm_call` enqueue boundary. The worker starts only when `automatic_extraction.enabled` is true.
 - Recovery is restart-safe: checkpoints advance per session, jobs are keyed by message ID/content hash, and stale `running` jobs are reclaimed after a lease. Under resource pressure jobs are deferred, not permanently skipped.
-- `merge.py` exists as an unwired 6F.2 helper; it is not imported by the 6F.1 path and no explicit memory write uses it.
+- `merge.py` is committed and canonical; it is no longer an unwired helper.
+  The 6F.1 worker calls `merge_fact`, which now shares the same entity
+  resolution, and explicit `memory_write`/`memory_update` can opt in via
+  `merge=True`.
+
+## 10. Phase 6F.2 — entity-aware merge and opt-in enrichment (2026-12-13)
+
+**Status: implemented and isolated-validated; 85/85 tests pass. Automatic
+extraction remains disabled by default; explicit writes keep their original
+contract unless `merge=True` is passed.**
+
+**Entity resolution.** Entities are notes plus project rows. A single exact
+title match (`score >= 1.0`) is decisive, so "Taurus" is not quarantined by
+a similar "Taurus Jr". Partial matches require a margin of at least 0.25
+between the best and second candidate and a best score of at least 0.7;
+otherwise the result is ambiguous and callers receive up to five candidate
+ids. Project rows whose normalized title matches an existing note are dropped
+so the note remains the content authority.
+
+**Enrichment and conflicts.** `enrich_note` parses an explicit `## Facts`
+block (falling back to the extraction parser for prose), adds facts to the
+existing note, and preserves unrelated facts, metadata and prose. `age` is
+marked time-dependent: an older age is quarantined rather than silently
+overwriting, while an explicit correction with the right hash updates it.
+Sensitive facts are quarantined, never copied into the note or vault. Explicit
+corrections may replace values; ambiguous contradictions are quarantined.
+
+**Explicit-write contract.** `memory_write(..., merge=False)` and
+`memory_update(..., merge=False)` preserve the existing behavior (a different
+body for an existing id is refused). Opt-in `merge=True` enriches by title
+when no id is supplied, enriches a supplied existing id, and returns candidate
+ids when the entity is ambiguous. `memory_update(merge=True)` requires
+`expected_hash` and a body; the tool-schema wrappers expose `merge`.
+
+**Concurrency.** `vault.note_lock()` takes an exclusive `fcntl.flock` on
+`.locks/<safe_id>.lock` around read-modify-write, so the extraction worker and
+explicit writes cannot overwrite each other. A lost creation race falls back
+to merging into the now-existing stable id; a stale `expected_hash` is
+rejected before the write.
+
+**Synchronization.** No duplicate structured memories are written; native
+synchronization remains a separate concern.
