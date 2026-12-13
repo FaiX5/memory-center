@@ -44,6 +44,7 @@ DEFAULTS: dict[str, Any] = {
     "local_rag_db": "@hermes@/local-rag/memory.db",
     "namespace": "vault",
     "projects_db": "@hermes@/memory-center/projects.sqlite3",
+    "state_db": "@hermes@/state.db",
     "performance": {
         "auto_memory_ops": "off",
         "index_archives": False,
@@ -125,6 +126,54 @@ DEFAULTS: dict[str, Any] = {
         "max_results": 10,
         "max_chars_per_result": 1200,
         "include_transcripts": True,
+        "fallback": {
+            "enabled": False,
+            "max_results": 3,
+            "max_chars_per_result": 800,
+            "include_transcripts": False,
+        },
+    },
+    "automatic_extraction": {
+        "enabled": False,
+        "worker_enabled": True,
+        "poll_seconds": 2.0,
+        "max_jobs_per_minute": 5,
+        "max_attempts": 5,
+        "debounce_seconds": 2.0,
+        "batch_turns": 1,
+        "min_confidence": 0.55,
+        "auto_write_confidence": 0.7,
+        "max_facts_per_turn": 3,
+        "state_db": "@hermes@/state.db",
+        "defer_grace_seconds": 60,
+        "max_pending": 500,
+        "job_lease_seconds": 120,
+    },
+    "session_archive": {
+        "enabled": False,
+        "archive_dir": "Archive",
+        "index": True,
+        "include_tool_output": False,
+        "max_files_per_run": 20,
+        "indexer": {
+            "manifest_path": "@hermes@/memory-center/sessions-index.json",
+            "queue_enabled": True,
+            "worker_enabled": False,
+            "drain_interval_seconds": 30,
+            "scan_interval_seconds": 300,
+            "max_queue_per_drain": 20,
+            "max_files_per_job": 50,
+            "max_retries": 5,
+            "max_file_mb": 20,
+            "dimensions": 512,
+            "exclude_globs": [
+                "**/.obsidian/**",
+                "**/_memory_center/**",
+                "**/quarantine/**",
+                "**/_backup_stubs/**",
+                "**/transcripts/**",
+            ],
+        },
     },
 }
 
@@ -192,6 +241,8 @@ class Config:
     native_memory_dir: str = DEFAULTS["native_memory_dir"]
     native_sync: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["native_sync"]))
     history_search: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["history_search"]))
+    automatic_extraction: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["automatic_extraction"]))
+    session_archive: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["session_archive"]))
 
     def __post_init__(self) -> None:
         """Expand "~", HERMES_HOME placeholders and env-independent paths."""
@@ -200,9 +251,15 @@ class Config:
         self.local_rag_db = _expand_path(self.local_rag_db)
         self.projects_db = _expand_path(self.projects_db)
         self.native_memory_dir = _expand_path(self.native_memory_dir)
+        if self.state_db:
+            self.state_db = _expand_path(self.state_db)
         self.indexer = copy.deepcopy(self.indexer)
         if self.indexer.get("manifest_path"):
             self.indexer["manifest_path"] = _expand_path(self.indexer["manifest_path"])
+        self.session_archive = copy.deepcopy(self.session_archive)
+        session_indexer = self.session_archive.get("indexer") or {}
+        if session_indexer.get("manifest_path"):
+            session_indexer["manifest_path"] = _expand_path(session_indexer["manifest_path"])
         self.history_search = copy.deepcopy(self.history_search)
 
     @classmethod
@@ -218,7 +275,7 @@ class Config:
             local_rag_db=str(raw.get("local_rag_db", DEFAULTS["local_rag_db"])),
             namespace=str(raw.get("namespace", DEFAULTS["namespace"])),
             projects_db=str(raw.get("projects_db", DEFAULTS["projects_db"])),
-            state_db=str(raw.get("state_db", "") or ""),
+            state_db=str(raw.get("state_db", DEFAULTS["state_db"])),
             performance=copy.deepcopy(_deep_merge(DEFAULTS["performance"], raw.get("performance") or {})),
             pre_llm=copy.deepcopy(_deep_merge(DEFAULTS["pre_llm"], raw.get("pre_llm") or {})),
             write=copy.deepcopy(_deep_merge(DEFAULTS["write"], raw.get("write") or {})),
@@ -227,6 +284,12 @@ class Config:
             native_sync=copy.deepcopy(_deep_merge(DEFAULTS["native_sync"], raw.get("native_sync") or {})),
             history_search=copy.deepcopy(
                 _deep_merge(DEFAULTS["history_search"], raw.get("history_search") or {})
+            ),
+            automatic_extraction=copy.deepcopy(
+                _deep_merge(DEFAULTS["automatic_extraction"], raw.get("automatic_extraction") or {})
+            ),
+            session_archive=copy.deepcopy(
+                _deep_merge(DEFAULTS["session_archive"], raw.get("session_archive") or {})
             ),
         )
 

@@ -300,3 +300,45 @@ def post_tool_call(**kwargs: Any) -> None:
     except Exception as exc:
         log.debug("post_tool_call ledger write failed: %s", exc)
     return None
+
+
+def post_llm_call(**kwargs: Any) -> None:
+    """Drain one completed user turn into the persistent extraction queue.
+
+    This hook fires once per successful, non-interrupted turn.  It deliberately
+    does not depend on the main LLM calling memory_write.  Extraction itself is
+    deterministic and runs in a separate bounded worker; this hook only needs
+    to persist the user turn's message ID and return quickly.
+    """
+    cfg = _cfg()
+    if cfg is None or not cfg.enabled:
+        return None
+    if not (cfg.automatic_extraction or {}).get("enabled", False):
+        return None
+    try:
+        message = _user_message(kwargs)
+        if not message:
+            return None
+        session_id = str(kwargs.get("session_id") or kwargs.get("task_id") or "")
+        if not session_id:
+            # state.db sessions are keyed by a real session ID; without one the
+            # message cannot be resolved durably, so do not guess.
+            log.debug("post_llm_call skipped: no session_id")
+            return None
+        # Import late to keep module import cheap and avoid a cycle if the
+        # worker is disabled.
+        from .extraction import enqueue_turn
+
+        result = enqueue_turn(
+            cfg,
+            session_id=session_id,
+            user_message=message,
+            timestamp=kwargs.get("timestamp") or kwargs.get("created_at"),
+            source="post_llm_call",
+        )
+        if not result.get("ok"):
+            log.info("post_llm_call enqueue skipped: %s", result.get("error"))
+        return None
+    except Exception as exc:  # noqa: BLE001 - must never break the turn
+        log.warning("post_llm_call enqueue failed: %s", exc)
+        return None

@@ -366,7 +366,7 @@ class BatchDTests(unittest.TestCase):
                                         "project_create", "project_update",
                                         "project_milestone", "project_decision",
                                         "project_get", "project_list"})
-        self.assertEqual(set(ctx.hooks), {"pre_llm_call", "post_tool_call"})
+        self.assertEqual(set(ctx.hooks), {"pre_llm_call", "post_tool_call", "post_llm_call"})
         self.assertIn("memory_center_durable_facts", ctx.sections)
         self.assertEqual(ctx.sections["memory_center_durable_facts"]["position"], "after_memory")
         self.assertIn('The required parameter is "body"', ctx.sections["memory_center_durable_facts"]["content"])

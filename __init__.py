@@ -65,13 +65,20 @@ def _settings(ctx: Any) -> dict:
             value = None
         if value is not None:
             raw[key] = value
-    for group in ("pre_llm", "write", "indexer", "history_search"):
+    for group in ("pre_llm", "write", "indexer", "history_search", "automatic_extraction", "session_archive"):
         try:
             value = ctx.get_config(group)
         except Exception:
             value = None
         if isinstance(value, dict):
             raw[group] = value
+    for key in ("projects_db", "state_db", "native_memory_dir"):
+        try:
+            value = ctx.get_config(key)
+        except Exception:
+            value = None
+        if value is not None:
+            raw[key] = value
     return raw
 
 
@@ -237,6 +244,15 @@ def register(ctx: Any) -> dict:
 
     ctx.register_hook("pre_llm_call", hooks.pre_llm_call)
     ctx.register_hook("post_tool_call", hooks.post_tool_call)
+    ctx.register_hook("post_llm_call", hooks.post_llm_call)
+
+    if _config.enabled and (_config.automatic_extraction or {}).get("enabled", False):
+        try:
+            from .memory_center.extraction import start_worker
+
+            start_worker(_config)
+        except Exception as exc:  # noqa: BLE001 - extraction must not block registration
+            log.warning("extraction worker not started: %s", exc)
 
     if _config.enabled:
         try:
@@ -253,6 +269,6 @@ def register(ctx: Any) -> dict:
         "plugin": "memory_center",
         "enabled": bool(_config.enabled),
         "tools": ["vault_search", "memory_write", "memory_update", "memory_propose", "memory_get", "history_search"],
-        "hooks": ["pre_llm_call", "post_tool_call"],
+        "hooks": ["pre_llm_call", "post_tool_call", "post_llm_call"],
         "scope": "memory notes + version snapshots only; disabled by default",
     }
