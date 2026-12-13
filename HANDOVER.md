@@ -908,7 +908,7 @@ or Hermes core were modified; no restart.
 
 ### 14 — Phase 6F.3 persistent archival and historical retrieval (2026-12-13)
 
-**Status: implemented and isolated-validated (45/45); full regression 85/85 OK; production archival and automatic fallback remain disabled; commit pending.**
+**Status: implemented, isolated-validated (45/45), regression-green (85/85), documented, and committed. Production archival and automatic fallback remain disabled; working tree clean.**
 
 **Uncommitted changes (plugin repo `/home/admin/.hermes/plugins/memory_center`):**
 - `memory_center/archival.py` (new) — canonical per-session archive writer. It reads Hermes `state.db` read-only, preserves original user/assistant messages in `Sessions/Hermes/<session_id>.md`, keeps compression summaries in a separate `<session_id>.summaries.md` sidecar, generates per-session `_index/<session_id>.md` cards, and appends incrementally with rebuild-on-backfill and duplicate prevention by message/summary IDs. Tool output is omitted by policy; tool-call arguments and transcript content are redacted.
@@ -925,4 +925,27 @@ or Hermes core were modified; no restart.
 
 **Production state unchanged:** `session_archive.enabled: false`, worker disabled, `history_search.fallback.enabled: false`; no services restarted; no production memories/config/archives modified; no backups restored; no external publish.
 
-**Remaining:** commit the validated implementation in incremental commits, record the commit hash and final status in this `HANDOVER.md` and the root `/home/admin/HANDOVER.md` mirror, then stop. The three pending requirements (dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault) remain recorded in section 10 of the root handover and are not being actioned by this plugin.
+**Remaining:** none for Phase 6F.3. Stop here. The three pending requirements (dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault) remain recorded in section 10 of the root handover and are not being actioned by this plugin.
+
+---
+
+### 15 — Phase 6F.3 final commit checkpoint (2026-12-13)
+
+**Status: Phase 6F.3 is validated, documented, and committed. Working tree clean. Production services were not restarted.**
+
+**Commits (plugin repo `/home/admin/.hermes/plugins/memory_center`):**
+- `74762ca` — Add persistent session archival engine and archive ledger tables (`archival.py`, `ledger.py`, `indexer.py`, `config.py`).
+- `bd0eb4a` — Add bounded history fallback and history schema tolerance (`hooks.py`, `tools.py`).
+- `9e0a7db` — Document Phase 6F.3 archival and historical retrieval (`CHANGELOG.md`, `ARCHITECTURE.md`, `DEVELOPMENT.md`).
+- `5de5707` — Record Phase 6F.3 validation checkpoint (`HANDOVER.md`).
+
+**Final validation after the last code fix:**
+- Lease recovery bug fixed: `Ledger.reclaim_stale_archive_jobs` now compares `lease_expires_at` directly against `now` instead of `now - lease_seconds`; the isolated test was strengthened to a near-expiry lease (`time.time() - 1`).
+- Focused isolated suite `/home/admin/.hermes/cache/scratch/6f3_isolated_test.py`: **RESULT PASS (45/45)**, including archival, separate summary sidecars, original-message preservation, no summary duplication, tool-output exclusion, credential redaction, repeat no-op, incremental update, summary-only update, duplicate prevention, ledger rows for jobs/checkpoints/index/FTS, read-only `state.db` and unchanged hash, near-expiry stale-lease recovery, checkpoint advancing to the actual max message ID, historical retrieval, `history_search` schema tolerance, automatic fallback on empty structured memory, short-question suppression, multipart allowance, lookup-error recording, ordinary conversation fast (<50 ms), and production ledger untouched/archive tables absent while disabled.
+- Full existing regression (`python3 -m unittest discover -s tests -v`): **85 tests, OK** (`Ran 85 tests in 26.816s`), exit 0.
+- `py_compile` on all modified/new modules: OK.
+- Working tree clean after commits; no uncommitted production or test changes.
+
+**Production state unchanged:** `session_archive.enabled: false`, worker disabled, `history_search.fallback.enabled: false`; no services restarted; no production memories/config/archives modified; no backups restored; no external publish.
+
+**Remaining:** none for Phase 6F.3. Stop here. The three pending requirements (dashboard Search/nonworking tabs, merged-memory dashboard, encrypted Secret Vault) remain recorded in section 10 and are not being actioned by this plugin.
