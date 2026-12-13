@@ -728,3 +728,21 @@ backup; do not sync. Residual risks: historical dead queue (173: 132 done,
 41 dead) will not auto-retry; current indexing is fine. Historical metadata
 WARNs remain isolated-only. x86_64/WSL2 and real-model latency were not
 re-tested in 6C.
+
+### 12.5 Phase 6E — post-restart verification and final assessment (2026-12-13)
+
+**Gateway restart not effective.** `systemctl --user show hermes-gateway.service`: MainPID 82143, ExecMainStartTimestamp 2026-12-12 17:37:21 +04, active/running. Dashboard MainPID 1428, 2026-12-12 14:18:59 +04. Both are unchanged from 6A/6C. `hermes-gateway-restart5.service` is failed, MainPID 0, last start 2026-12-12 16:50:53. The operator-confirmed restart did not replace the main processes; the assistant did not restart them (prohibited).
+
+**Loaded implementation vs installed.** Repo HEAD `323397afa6837c4ef137785364c6df8ffe88b764` is docs-only vs frozen `410b1ee`. Installed hashes match HEAD: plugin.yaml f6e0e0b5…, tools.py 8121914d…, __init__.py 486d6569…, dashboard/plugin_api.py 776f70e5…. The live gateway process started before the installed code mtimes (tools.py 2026-12-13 04:17; plugin_api.py 2026-12-12 23:44), so the running process is not the current build.
+
+**Installed code is correct.** In-process `vault_search` on the installed plugin for `MC6C_FICTIONAL_20261213` returns `ok:true`, `total:1`, `memory_id: "mc_8d28746726a56538"` (stable), `rag_row_id: "887"` (separate), source `vault:memory/mc_8d28746726a56538.md`, score 0.096086, `degraded:false`.
+
+**Live gateway still stale.** Live `vault_search` returns `memory_id: "887"` (SQLite rowid) and no `rag_row_id`; the snippet includes frontmatter `id: "mc_8d28746726a56538"`. Live `memory_get` with the stable ID returns `ok:true`, title "MC6C FICTIONAL LIVE WRITE TEST", hash `c2153df4…`, body containing `CORRECTED_20261213` (805 B, 15 ms); live `memory_get` with rowid `887` returns `ok:false, "memory not found"` (57 B, 15 ms). The stable ID is consumable; the rowid is not.
+
+**Fresh-session automatic retrieval — PASS.** New session `local-ece03c3aa80e86c8993ca1fe6bf5e4fec6706a907ffb7de52d0dda5a568f0f71`, prompt forbade tool calls/file searches/history_search; no tool calls. Ledger event **314** (ts 1797152766.9586544) records `retrieve`, `duration_ms=128`, `method=hybrid_lexical`, `limit=1`, counts native 13 / projects 25 / rag_rows 826 / vault 40, and one included result `mc_8d28746726a56538` score 0.8361, source `vault:memory/mc_8d28746726a56538.md`, trust active. No exclusion for that ID. The final answer quoted the corrected body: "CORRECTED_20261213: this fictional memory was corrected by the live validation path."
+
+**Production data — intact for this test.** Pre snapshot: ledger 313 events / sources 29 / versions 33 / jobs 0 / quarantine 0; RAG 840; projects 6/12/7/29; vault `memory/` 36 `.md` (37 all files). Post: ledger 314 (exactly one new `retrieve` event 314), sources 29, versions 33, RAG 840, projects unchanged, vault 36/37. No new memory file, no RAG/project write. The 6D-post tool probes added events 296–313 (read-only `vault_search`/`memory_get`) but no data changes.
+
+**Live dashboard — data current, loaded code stale.** `/api/plugins/memory_center/overview` HTTP 200: `api_marker mc-2026-12-12-unified-v1`, `memory_notes:40`, ledger `29/33/314/0/0`, `state_db 133/27,441`, RAG `vault 826 + default:local 14 = 840`. Dashboard process PID 1428 started 2026-12-12 14:18:59, before `plugin_api.py` 2026-12-12 23:44:46 and `tools.py` 2026-12-13 04:17, so loaded-code freshness is not proven. `/search` returned HTTP 401 in the final short-lived-token probe (access/session quirk); the 6C/6D `/search` stable-ID result and this `/overview` 200 remain valid.
+
+**6E verdict.** Installed code passes; live deployment regression is **not resolved**. Phase 6 is **not complete**. Remaining blocker: operator restart of `hermes-gateway.service` from a separate SSH terminal, then re-run the live `vault_search` JSONL check and confirm `memory_id` starts with `mc_` and `rag_row_id` is present; optionally restart the dashboard to prove loaded-code freshness. No extra memories, metadata repairs, reinstalls, restarts, reindexes, synchronizations or publications were performed by the assistant.
