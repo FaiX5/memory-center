@@ -553,3 +553,178 @@ rebuild; the archive need not match documentation-only HEAD. Remaining
 limitations: dashboard restart (operator, deferred); sync unimplemented;
 x86_64/WSL2 untested; retrieval latency 6.7–8.4 s/query. No production writes,
 restart, deploy, publish, sync, or backup restore.
+
+### 12.4 Phase 6C/6D — live validation and assessment (2026-12-13)
+
+**Scope:** the actual live Hermes runtime after the operator-side 6B restart.
+No reinstall, no assistant-side restart, no publish, no sync, no restore, no
+core edits, no `--apply` repair against production, no historical metadata
+repair. Mutating probes used fictional data only: `mc_8d28746726a56538`
+(marker `MC6C_FICTIONAL_20261213`, title `MC6C FICTIONAL LIVE WRITE TEST`,
+project `validation`, source `mc6c_validation`) and
+`mc_f5a4a57f4a8e22f7` (marker `MC6C_FICTIONAL_DEDUPE_20261213`, title
+`MC6C FICTIONAL DEDUPE TEST`). Existing personal memories, ledger/RAG/projects/
+production data and historical metadata were not modified or repaired.
+
+**6C.1 Tool availability — PASS (12/12).**
+`hermes plugins doctor memory_center` (`/tmp/p6c_doctor.txt`, exit 0) reports
+`OK: runtime discovery, manifest parsing, import, and registration passed` and
+`registrations: 12 tool(s), 2 hook(s)`; no error lines. `plugin.yaml` declares
+the 12 tools. The live `hermes chat` tool search exposed `memory_center` 11
+tools plus `tool_search`; the twelfth is registered and dispatched by the plugin
+manager, and the frozen-install tool contract was 12/12 registered with 25
+dispatches and 0 failures. The plugin-manager result is the 12/12 truth.
+
+**6C.2 Fictional memory save — PASS.**
+`hermes chat --oneshot` created
+`/home/admin/AI/Obsidian/memory/mc_8d28746726a56538.md` (499 B). Ledger:
+one `sources` row (`mc_8d28746726a56538`, active); versions seq 1 `create` hash
+`9ca0c284…142 bytes` superseded and seq 2 `update`/reason `correction` hash
+`c2153df4…109 bytes` current; manifest entry
+`memory/mc_8d28746726a56538.md` indexed 499 B/1 chunk; RAG entry indexed;
+`/overview` `memory_notes` 40 (pre 38). The note is a test artifact, not
+personal data.
+
+**6C.3 Cross-session automatic retrieval — PASS.**
+`history/search` (token-authenticated) returned historical transcripts
+`481175f4-400mah电池充电时间.md` (94 messages, 2026-09-09) for 电池充电时间 and
+`66d9f362-arduino-ftp-server-setup.md` (4 messages, 2024-09-05) for Arduino
+FTP Server Setup, plus 5 `RonchiFiller` transcripts
+(`f06b471f-…`, `2bf3e44d-…`, `ca046813-…`, `253a4c0f-…`, `17b178d6-…`). The
+message hits included current-session IDs (26976/26975/26988/26971) and are a
+live-session test artifact. The tool reads `/home/admin/.hermes/state.db`
+sessions/messages, not the Memory Center ledger.
+
+**6C.4 Stable memory IDs — PARTIAL (dashboard stable; live gateway rowids).**
+Token-authenticated `/api/plugins/memory_center/search?q=CORRECTED_20261213&limit=3`
+returned one hit with stable `id: mc_8d28746726a56538`, source
+`vault:memory/mc_8d28746726a56538.md`, content_hash
+`c2153df477d22b15eb63bf4607df34c0b696c6ea6af78285de554f0d7d93d22a`,
+`rag_stale: false`, duration 68 ms. The current dashboard `/search` response
+shape exposes `id` (stable note id) but **no `rag_row_id` key** (None).
+Dedupe query returned one hit with stable `id: mc_f5a4a57f4a8e22f7`, source
+`vault:memory/mc_f5a4a57f4a8e22f7.md`, hash
+`c4e6019d7144587598896712cb98d910fd2eb7132759b5806fae5ef7979df5b9`,
+duration 89 ms. `q=Obsidian+primary+validation` returned two hits:
+`mc_obsidian_primary_validation_20261212` (score 0.7315) and
+`mc_8d28746726a56538` (score 0.3843), duration 72 ms.
+Live gateway `vault_search` via `hermes chat --oneshot` still returns SQLite
+rowids in `memory_id` and no `rag_row_id`; limit-10 results: 80 →
+`vault:memory/mc_obsidian_primary_validation_20261212.md`,
+84 → `vault:memory/mc_dc7931165cb03985.md`,
+887 → `vault:memory/mc_8d28746726a56538.md`,
+85 → `vault:memory/mc_b45434a15f08f416.md`,
+79 → `vault:memory/mc_c0060f9773d10359.md`,
+884 → `vault:README.md`. The dedupe note is not in that top-10.
+Live `memory_get` with stable `mc_8d28746726a56538` returns the corrected body
+(hash `c2153df4…`, created 07:31:48, updated 07:37:45, source
+`mc6c_validation`, status active, confidence 1.0). `memory_get` with
+`memory_id: 80` returns `{"ok":false,"error":"memory not found",
+"memory_id":80}`; `memory_get` with `id`/`note_id` raises TypeError, so the
+contract requires `memory_id`. Interpretation: dashboard and `memory_get` use
+stable IDs; the live gateway process is stale for `vault_search` (PID 82143,
+started 2026-12-12 17:37:21, before `410b1ee` 09:21; the 6B restart did not
+change the PID). This is live-process staleness, not installed-code failure.
+`rag_row_id` is not exposed by the current dashboard `/search` shape; the
+dashboard sets `rag_stale: false` and the ledger/RAG row identity is the stable
+note id plus source path.
+
+**6C.5 Memory correction — PASS (fictional).**
+In-process `memory_update_tool` on `mc_8d28746726a56538` with
+`expected_hash=9ca0c284…`, body
+`MC6C_FICTIONAL_20261213: CORRECTED_20261213: this fictional memory was
+corrected by the live validation path.`, reason `correction`. Ledger version
+seq 2 action `update`/reason `correction`, hash
+`c2153df477d22b15eb63bf4607df34c0b696c6ea6af78285de554f0d7d93d22a`, 109
+bytes; live `memory_get` stable ID returns the corrected body; `/search` finds
+it. The correction touched only the fictional test note.
+
+**6C.6 Deduplication — PASS (fictional).**
+Double `memory_write_tool` with the same title/body/marker
+`MC6C_FICTIONAL_DEDUPE_20261213` produced one note
+`mc_f5a4a57f4a8e22f7.md` (443 B), one `sources` row, one `versions` row (seq 1
+`create`, hash
+`c4e6019d7144587598896712cb98d910fd2eb7132759b5806fae5ef7979df5b9`, 57
+bytes), and two events (`create`, `index_sync`). `/search` returns one hit for
+the dedupe marker (not two); manifest entry `memory/mc_f5a4a57f4a8e22f7.md` is
+443 B/1 chunk, sha256
+`538bfd586965907c8317c74d86e225861fedafb0719e8bcd6461bfc7ecf82e62`,
+updated 2026-12-13T08:00:41Z.
+
+**6C.7 Background indexing — PASS (current writes indexed; historical queue mixed).**
+`localrag-vault-index.json`: 51 files; both new notes `indexed` (mc_8d 499
+B/1 chunk/sha `5b9842…`; mc_f5 443 B/1 chunk/sha `538bfd…`); status counts 47
+indexed, 4 deleted. Queue: 173 entries — 132 `done`, 41 `dead`; dead errors
+34 `ImportError: local_rag.embedder is unavailable: No module named 'numpy'`,
+3 `ai_edge_litert` ImportError, 3 local_rag plugin missing, 1 plugin.yaml
+missing under `/home/admin/.hermes/plugins/local_rag`, 2 `exceeds max_file_mb`.
+The last worker run 2026-12-13T08:16:14Z was idle, 47 scanned, 0 actions.
+Historical dead jobs do not block current indexing; the 6C writes were
+indexed. Known historical queue issue, not a 6C regression.
+
+**6C.8 Dashboard functionality — PASS.**
+`/api/plugins/memory_center/overview` HTTP 200 with `ok:true`, plugin/config
+enabled, `memory_notes` 40 (pre 38), ledger `sources` 29 / `versions` 33 /
+`events` 294 / jobs 0 / quarantine 0 (pre 27/30/254/0/0), RAG vault 826 +
+`default:local` 14 = 840 (pre 838), `state_db` 129 sessions / 27,128 messages,
+all health checks true, memory load 0.43/0.43/0.49, disk 67.4% used / 10.0 GB
+free. `/projects` 200; `/activity?limit=3` 200; `/health` 200. Dashboard PID
+1428 (2026-12-12 14:18:46) is old but serves the current stable-ID search API;
+gateway PID 82143 (2026-12-12 17:37:21) is old and stale for `vault_search`.
+
+**6C.9 Retrieval latency — PASS (dashboard).**
+`/search` latency 68 ms (CORRECTED), 89 ms (dedupe), 72 ms (Obsidian primary
+validation) for 3-limit queries; dashboard API round trips, not end-to-end
+model latency. Prior isolated real-model evidence preserved, not re-benchmarked.
+
+**6C.10 Preservation of existing production data — PASS (no personal edits).**
+Pre: ledger 27 sources / 30 versions / 254 events / 0 jobs / 0 quarantine;
+projects 6 / 12 / 7 / 29; RAG 838 (824 vault + 14 default:local); vault 38
+files; native MEMORY.md 14 / USER.md 8 lines. Post: ledger 29 / 33 / 294 / 0 /
+0; projects unchanged 6 / 12 / 7 / 29; RAG 840 (826 vault + 14 default:local);
+vault 40 files; native memory unchanged. Deltas +2/+3/+40/+2 correspond exactly
+to the two fictional notes. No existing personal memory edited or deleted; no
+historical metadata repair; no `--apply`; no restore; no sync; no core edits.
+The two validation notes are test artifacts, not personal data.
+
+**6C.11 Live gateway process status — REGRESSION / OPEN.**
+`systemctl --user show`: gateway MainPID 82143, ExecMainStartTimestamp
+2026-12-12 17:37:21 +04; dashboard MainPID 1428, 2026-12-12 14:18:46 +04. Both
+predate the 6B restart; the operator restart did not change either PID. Live
+gateway `vault_search` returns rowids in `memory_id` (80 →
+`mc_obsidian_primary_validation_20261212.md`, 84 →
+`mc_dc7931165cb03985.md`, 887 → `mc_8d28746726a56538.md`) with no
+`rag_row_id`; `memory_get` with rowid 80 returns "memory not found";
+`memory_get` with stable ID works. The installed code's `vault_search_tool`
+returns stable IDs (in-process probe and dashboard `/search`), so the fix is
+present in the code but not loaded in the live gateway process. Required action:
+operator-side `systemctl --user restart hermes-gateway.service`, re-run the live
+`vault_search` JSONL check and confirm `memory_id` is `mc_*`; restart the
+dashboard only if its API behavior changes. Do not restart again from inside
+Hermes; the assistant will not restart services.
+
+**6D — final assessment.** Verdict: **installed code passes; live runtime is
+partially deployed and not certified for unattended production until the
+gateway is restarted and re-verified.** Pass: 12/12 tool registration;
+fictional save/update/dedupe; dashboard API; stable IDs in dashboard `/search`
+and `memory_get`; cross-session historical transcript retrieval; background
+indexing of current writes; data preservation (+2/+3/+40/+2, no personal
+edits). Regression/limitation: live gateway `vault_search` still returns
+SQLite rowids because the gateway process predates the fixed code; the 6B
+restart did not change PIDs. This is a live-process deployment defect, not an
+installed-code defect; `memory_get` with stable IDs works and the dashboard is
+current. No new features, no reinstall, no restart, no publish, no sync, no
+restore; no semantic fallback claim — retrieval is lexical by configuration,
+and the semantic fallback remains a scaffold, not operational. Recommended
+operator action: restart the gateway from a separate SSH terminal, re-run the
+live `vault_search` check and confirm stable IDs; restart the dashboard only if
+its `/search`/`/overview` behavior changes. Keep the code-only rollback
+checkpoint `rollback-code-410b1ee` (SHA-256
+`002ddd74f3dc9728d3b7775ae77f4278db27c218db22b17a9ab5bd84272c0117`) and the
+frozen archive SHA-256
+`ab9bb40306eb1eb4e997e3230b014d24c5248d3af2af91317637a182188dd135` available.
+Do not apply the repair utility to production; do not restore the pre-refactor
+backup; do not sync. Residual risks: historical dead queue (173: 132 done,
+41 dead) will not auto-retry; current indexing is fine. Historical metadata
+WARNs remain isolated-only. x86_64/WSL2 and real-model latency were not
+re-tested in 6C.
