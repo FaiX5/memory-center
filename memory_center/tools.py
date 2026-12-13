@@ -908,6 +908,23 @@ def _history_transcript_hits(
     vault_root = _expand_path(str(getattr(cfg, "vault_root", "~/AI/Obsidian")))
     if not terms or not os.path.isdir(vault_root):
         return [], "no transcripts"
+    # Prefer the persistent transcript index: warm lookups only stat files and
+    # read the few matches.  If the index cannot complete (cold backfill or
+    # deadline), fall back to the legacy bounded walk below.
+    try:
+        from . import transcript_index
+
+        idx = transcript_index.get_index(cfg)
+        try:
+            stats = idx.ensure(vault_root, timeout_s=30.0)
+            if stats.get("ok"):
+                hits, err = idx.search(terms, limit, vault_root)
+                if err == "ok":
+                    return hits, "ok"
+        finally:
+            idx.close()
+    except Exception:
+        pass
     roots = [os.path.join(vault_root, "Sessions"), os.path.join(vault_root, "Archive")]
     if os.path.isdir(vault_root):
         for dirpath, dirnames, _files in os.walk(vault_root):

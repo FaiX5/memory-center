@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -24,6 +25,8 @@ from typing import Any, Iterable
 from .config import Config, load_config
 from .ledger import Ledger
 from .redaction import scrub
+
+log = logging.getLogger(__name__)
 
 
 class ArchiveError(RuntimeError):
@@ -527,6 +530,15 @@ def archive_session(
         index_hash=hashlib.sha256(card_text.encode("utf-8")).hexdigest(),
     )
 
+    # Keep the fallback lexical index in step with the archive.  Failures are
+    # non-fatal: the next lookup detects the mtime/size change and indexes it.
+    try:
+        from . import transcript_index
+
+        transcript_index.upsert_files(cfg, [transcript_path, summary_path, card_path])
+    except Exception:  # noqa: BLE001 - archival already committed
+        log.debug("transcript index update failed for %s", session_id, exc_info=True)
+
     result = ArchiveResult(
         session_id=session_id,
         path=str(transcript_path),
@@ -566,34 +578,78 @@ def scan_state_archives(
         return {"ok": False, "error": f"Hermes state.db not found: {state_db}", "scanned": 0, "enqueued": 0}
     conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            "SELECT s.id AS session_id, s.title AS title, s.created_at AS created_at,"
-            " s.updated_at AS updated_at, COUNT(m.id) AS message_count,"
-            " MAX(m.id) AS last_message_id"
-            " FROM sessions s LEFT JOIN messages m ON m.session_id=s.id"
-            " GROUP BY s.id ORDER BY s.updated_at DESC, s.created_at DESC LIMIT ?",
-            (max(1, int(max_sessions)),),
-        ).fetchall()
-    finally:
-        conn.close()
     enqueued: list[str] = []
     scanned = 0
-    for row in rows:
-        scanned += 1
-        sid = str(row["session_id"])
-        last_id = int(row["last_message_id"] or 0)
-        index = ledger.archive_index_get(sid)
-        index_path = str((index or {}).get("path") or "")
-        if index is not None and int(index.get("last_message_id") or 0) >= last_id and index_path and Path(index_path).exists():
-            continue
-        ledger.enqueue_archive(
-            sid,
-            content_hash="",
-            message_count=int(row["message_count"] or 0),
-            last_message_id=last_id,
-        )
-        enqueued.append(sid)
+    try:
+        max_message_id = int(conn.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0)
+        watermark = ledger.get_meta("archive_scan_watermark")
+        if watermark is not None and int(watermark or 0) == max_message_id:
+            try:
+                pending = int(
+                    ledger.connect().execute(
+                        "SELECT COUNT(*) FROM archive_jobs "
+                        "WHERE status IN ('pending','running','failed')"
+                    ).fetchone()[0]
+                    or 0
+                )
+            except Exception:
+                pending = 0
+            if pending == 0:
+                return {
+                    "ok": True,
+                    "scanned": 0,
+                    "enqueued": 0,
+                    "fast_path": True,
+                    "max_message_id": max_message_id,
+                }
+        total_sessions = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] or 0)
+        target = max(1, int(max_sessions))
+        pagesize = max(50, target * 10)
+        offset = 0
+        # The old implementation applied LIMIT max_sessions before checking
+        # which sessions already had an archive index. Once the newest 20 were
+        # archived, the next scan returned the same 20, skipped all of them,
+        # and enqueued nothing -- the other 180 sessions were stuck behind a
+        # stale window. Page past indexed sessions and enqueue up to max_sessions
+        # real backlog items so bounded cycles drain the queue instead of
+        # latching onto the same page.
+        while len(enqueued) < target:
+            page = conn.execute(
+                "SELECT s.id AS session_id, s.title AS title, s.created_at AS created_at,"
+                " s.updated_at AS updated_at, COUNT(m.id) AS message_count,"
+                " MAX(m.id) AS last_message_id"
+                " FROM sessions s LEFT JOIN messages m ON m.session_id=s.id"
+                " GROUP BY s.id ORDER BY s.updated_at DESC, s.created_at DESC, s.rowid DESC"
+                " LIMIT ? OFFSET ?",
+                (pagesize, offset),
+            ).fetchall()
+            if not page:
+                break
+            for row in page:
+                scanned += 1
+                if len(enqueued) >= target:
+                    break
+                sid = str(row["session_id"])
+                last_id = int(row["last_message_id"] or 0)
+                index = ledger.archive_index_get(sid)
+                index_path = str((index or {}).get("path") or "")
+                if index is not None and int(index.get("last_message_id") or 0) >= last_id and index_path and Path(index_path).exists():
+                    continue
+                ledger.enqueue_archive(
+                    sid,
+                    content_hash="",
+                    message_count=int(row["message_count"] or 0),
+                    last_message_id=last_id,
+                )
+                enqueued.append(sid)
+            offset += len(page)
+            if offset >= total_sessions:
+                break
+        scanned_all = offset >= total_sessions
+        if not enqueued and scanned_all:
+            ledger.set_meta("archive_scan_watermark", max_message_id)
+    finally:
+        conn.close()
     return {"ok": True, "scanned": scanned, "enqueued": len(enqueued), "session_ids": enqueued}
 
 
