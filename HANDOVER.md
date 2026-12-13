@@ -2,9 +2,17 @@
 
 **Status:** Phase 4 (real-model/cross-platform) and Phase 5 (5A existing-data
 compatibility, 5B functional regression, 5C deployment readiness, 5D
-documentation) are complete and checkpointed. 5A: 22/22 on an isolated snapshot;
-5B: 14/14 isolated; 50/50 hermetic tests; clean install passes. One open defect
-(MC-DEF-001, `vault_search` rowid `memory_id`), two integrity-metadata WARNs.
+documentation) are complete and checkpointed. 5A: 24/24 on the repaired isolated snapshot (23/23 on the pre-repair production
+snapshot with its two legacy ledger WARNs); 5B: 15/15 isolated; 57/57 hermetic
+tests; clean install passes. MC-DEF-001 (`vault_search` rowid `memory_id`) is
+fixed in the working tree and validated: `memory_id` is the stable Obsidian note
+id and `rag_row_id` carries the local_rag primary key separately.
+`memory_update` now refreshes `sources.content_hash` automatically, verified by
+`HashInvariantTests` and the isolated 5B/5E harnesses. Two integrity-metadata
+WARNs remain: 10/38 non-ledger native-mirror notes carry a source hash instead
+of a body hash (expected migration artifacts), and the pre-repair snapshot shows
+2/27 ledger rows that the repair utility corrects on `/tmp` copies. No restart,
+deploy, publish, sync, or production write.
 No restart, deploy, publish, sync, or production write.
 
 **Scope freeze:** No semantic retrieval enhancements, dashboard redesign, or
@@ -339,28 +347,38 @@ destination is named.
 
 5A — existing-data compatibility (isolated snapshot `/tmp/mc_phase5a_snapshot`,
 read-only production backups; no production writes):
-- 22/22 checks pass: vault retrieval (Kestrelmoor, Arctic Phoenix current vs
-  superseded), native MEMORY.md mirror, 38 vault files/id match, statuses active
-  only, ledger 27 sources all present, RAG 838 memories/838 FTS, namespaces
-  (vault 824, default:local 14), projects 6/12/7/29, config paths/manifest,
-  history_search 5 messages, and the MC-DEF-001 defect/workaround checks.
+- 24/24 checks pass on the repaired isolated snapshot `/tmp/mc_phase5a_repaired_snapshot`
+  (production backups, source paths redirected to `/tmp`, then
+  `repair_content_hashes.py --apply`): vault retrieval (Kestrelmoor, Arctic Phoenix
+  current vs superseded), native MEMORY.md mirror, 38 vault files/id match,
+  statuses active only, ledger 27 sources all present, RAG 838 memories/838 FTS,
+  namespaces (vault 824, default:local 14), projects 6/12/7/29, config
+  paths/manifest, history_search 5 messages, and the Task 1 contract checks
+  (`memory_id` = note id, `rag_row_id` separate, `memory_get` by search id
+  succeeds). The pre-repair `/tmp/mc_phase5a_snapshot` still reports 23/23 with
+  the two legacy ledger WARNs; that is the before/after pair, not a failure.
 - Real archive dry-runs: ChatGPT 600 sessions/597 messages; DeepSeek
   143/4302 via `load_sessions`.
-- WARNs (integrity metadata, not retrieval blockers): 2/27 ledger `content_hash`
-  values lag the current note body; 10/38 non-ledger native-mirror notes carry a
-  source hash instead of a body hash. RAG hashes and metadata are current.
-- Open defect: `vault_search` `memory_id` is the RAG rowid (e.g. `"94"`), so
-  `memory_get` on a hit fails; `path`/note id works. Documented in
-  `/home/admin/.hermes/memory-center/DEFECTS.md`; harness asserts the rowid and
-  the path-stem workaround.
+- WARNs (integrity metadata, not retrieval blockers): in the pre-repair
+  snapshot 2/27 ledger `content_hash` values lag the current note body, and
+  10/38 non-ledger native-mirror notes carry a source hash instead of a body
+  hash. The 2 ledger rows are corrected by the repair utility on isolated copies
+  (0 remain in the repaired snapshot); the 10 native mirrors are migration
+  artifacts. RAG hashes and metadata are current.
+- MC-DEF-001 is fixed in the working tree: `memory_id` is the note id, `rag_row_id`
+  is separate, and `memory_get`/`memory_update` consume the search result
+  directly. See `/home/admin/.hermes/memory-center/DEFECTS.md` (updated after the
+  commit) and `HashInvariantTests`.
 
 5B — functional regression (isolated `/tmp/mc_phase5b_work`; production ledger
-backed up before/after; writes confined to the copy): 14/14 pass — write creates
+backed up before/after; writes confined to the copy): 15/15 pass on
+`/tmp/mc_phase5b_work` rebuilt from the repaired 5A snapshot — write creates
 note/source/RAG/retrieval; update rejects a stale hash, accepts the current one,
-creates v2, excludes the old body, and makes the new body retrievable;
-production ledger unchanged. Initial 0-RAG-row runs were harness config
-(`index_after_write` false, `MEMORY_CENTER_LOCAL_RAG_PLUGIN` unset), not plugin
-defects. Hermetic suite 50/50 OK (6.3 s).
+creates v2, excludes the old body, makes the new body retrievable, and refreshes
+`sources.content_hash` to the new body; production ledger unchanged. Initial
+0-RAG-row runs were harness config (`index_after_write` false,
+`MEMORY_CENTER_LOCAL_RAG_PLUGIN` unset), not plugin defects. Hermetic suite
+57/57 OK (7.6 s).
 
 5C — deployment readiness:
 - Clean install from a fresh clone at `17c65d7` exits 0 (harness fixed for the
@@ -383,6 +401,28 @@ defects. Hermetic suite 50/50 OK (6.3 s).
   with a current-status block and its 2026-12-12 "11/11" line marked historical.
 - `/home/admin/.hermes/memory-center/CHECKPOINTS.md` and
   `IMPLEMENTATION_PROGRESS.md` carry the Phase 5A/5B checkpoints plus 5C/5D.
+
+11 — Task 1 and Task 2 (validated, 2026-12-13):
+- Task 1 (`vault_search` memory-ID contract): `memory_id` is now the stable
+  Obsidian note id from the indexed metadata (validated against the file), and
+  `SearchHit.rag_row_id` exposes the local_rag primary key separately. Non-vault
+  rows keep the rowid as `memory_id` for backward compatibility. `memory_get`
+  and `memory_update` consume a search result directly. Regression test:
+  `test_vault_search_hit_uses_stable_note_id_and_exposes_row_id`; contract
+  harness `/tmp/phase5e_search_contract.py` and isolated 5A pass. Historical
+  archive rows remain distinguishable via `trust`/`status` and are excluded by
+  default; they are not surfaced as editable current memories.
+- Task 2 (`memory_update` source-hash refresh): `ledger.add_version()` now
+  refreshes the `sources` row (content hash, bytes, mtime) automatically from
+  the current file when no explicit `source_sync` is supplied; `memory_update`
+  relies on that. `HashInvariantTests` (create/update/dedup/native sync), the
+  isolated 5B ledger assertion, and the 5E contract pass. A dry-run/apply
+  diagnostic, `scripts/repair_content_hashes.py`, corrects pre-existing stale
+  `sources` rows on isolated copies; it never writes vault files, `versions`, or
+  the RAG index and has not been run against production. On the repaired 5A
+  snapshot the 2/27 ledger rows are current; production remains untouched.
+- Committed as the validated Task 1/2 checkpoint; the release package and clean
+  install are rebuilt/re-run from that commit, with docs/checkpoints updated.
 
 Blockers/limitations: dashboard restart (operator, deferred); dist harness
 staleness (rebuild/revalidate before shipping); sync unimplemented;

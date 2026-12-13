@@ -144,20 +144,32 @@ used the available embedding path in an isolated run.
    A write that completes before indexing is visible by id but may be temporarily
    absent from search until the index drains.
 
-### Known defect (open)
+### Memory IDs and content hashes (Task 1 / Task 2, fixed)
 
-`vault_search` sets `memory_id` to the RAG rowid (`str(row["id"])`) instead of
-the note id. `path` and `metadata_json.memory_id` are correct; `memory_get` on
-the rowid fails. See `/home/admin/.hermes/memory-center/DEFECTS.md` (MC-DEF-001).
-The verification harness documents the defect and the path-stem workaround; the
-plugin code is unchanged.
+`vault_search` now returns the stable Obsidian note id in `memory_id`, read from
+the indexed metadata and validated against the file; the local_rag primary key
+is exposed separately as `SearchHit.rag_row_id`. Non-vault rows keep the rowid
+for backward compatibility. `memory_get`/`memory_update` consume a search result
+directly. Historical archive rows remain distinguishable via `trust`/`status`
+and are excluded from default editable results.
+
+`ledger.add_version()` refreshes the `sources` row (content hash, bytes, mtime)
+automatically from the current file when no explicit `source_sync` is supplied;
+`memory_update` relies on that. `HashInvariantTests`, the isolated 5B ledger
+assertion, and the 5E contract cover create/update/dedup/native-sync hash
+consistency. `scripts/repair_content_hashes.py` is an isolated diagnostic/repair
+aid for pre-existing stale rows (dry run by default; `--apply` touches only
+`sources`, never vault files, `versions`, or the RAG index) and is not the
+implementation. See `/home/admin/.hermes/memory-center/DEFECTS.md` (MC-DEF-001,
+closed in the working tree).
 
 ## 5. Packaging, install, upgrade, rollback
 
 - Source package: `dist/memory-center-0.1.0-20261213.tar.gz` + `SHA256SUMS`,
-  built from Git-tracked files. It contains no runtime data, vault contents, or
-  credentials. The bundled `scripts/test_clean_install.py` predates harness fix
-  `17c65d7`; runtime code matches HEAD.
+  built from the validated Git commit. It contains no runtime data, vault
+  contents, or credentials. The harness reads `git archive` as binary so a
+  bundled `dist` tarball cannot break extraction; the release is rebuilt from
+  the commit that passes the full suite and clean-room install.
 - Clean-room harness (`scripts/test_clean_install.py`) installs from a fresh clone,
   initializes runtime data, exercises 12/12 tool contracts, retrieval, indexing,
   importer dry-runs, upgrade/data preservation, repeat install, dashboard, and
@@ -193,16 +205,18 @@ outside historical prose/tests.
 
 ## 8. Phase 5 verification summary
 
-- 5A existing-data compatibility: 22/22 checks on an isolated snapshot; real
-  archive dry-runs (ChatGPT 600/597, DeepSeek 143/4302). Two integrity-metadata
-  WARNs (ledger/native source hashes lag current body; RAG hashes current) and
-  MC-DEF-001.
-- 5B functional regression: 14/14 on an isolated copy; write/update/versioning,
-  stale-hash rejection, superseded exclusion, retrieval, and production-ledger
-  isolation. 50/50 hermetic tests OK.
-- 5C deployment readiness: runtime package code matches HEAD; clean install passes;
-  dist harness copy is stale by one commit; live dashboard process predates
-  `plugin_api.py` and needs an operator restart (not performed).
+- 5A existing-data compatibility: 24/24 on the repaired isolated snapshot
+  (23/23 pre-repair with two legacy ledger WARNs); real archive dry-runs
+  (ChatGPT 600/597, DeepSeek 143/4302). Task 1 contract checks pass; 10/38
+  non-ledger native-mirror source hashes are expected migration artifacts, and
+  the 2/27 pre-repair ledger lags are corrected on `/tmp` copies.
+- 5B functional regression: 15/15 on the repaired snapshot; write/update/versioning,
+  stale-hash rejection, superseded exclusion, retrieval, source-hash refresh,
+  and production-ledger isolation. 57/57 hermetic tests OK.
+- 5C deployment readiness: rebuild from the validated commit, verify tarball
+  contents/SHA-256, then clean install the packaged implementation; live
+  dashboard process predates `plugin_api.py` and needs an operator restart
+  (not performed).
 - 5D documentation: this file, `DEVELOPMENT.md`, updated `HANDOVER.md`, root
   handover synchronization, and defect note.
 

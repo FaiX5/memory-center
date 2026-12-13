@@ -6,6 +6,7 @@ Stdlib only; the vault and ledger are temporary per test.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -18,9 +19,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from memory_center import hooks, indexer, retriever, tools  # noqa: E402
+from memory_center import hooks, indexer, native_sync, retriever, tools, vault  # noqa: E402
 from memory_center.config import Config, load_config  # noqa: E402
+from memory_center.ledger import Ledger  # noqa: E402
 from memory_center.redaction import scrub  # noqa: E402
+
+
+def body_hash(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").strip().encode("utf-8") + b"\n").hexdigest()
 
 
 def make_cfg(tmp: str, **overrides) -> Config:
@@ -50,7 +56,7 @@ def make_rag(path: str, rows: list[tuple[str, str, str]]) -> None:
     conn = sqlite3.connect(path)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY, namespace TEXT, text TEXT,"
-        " source TEXT, kind TEXT, confidence REAL, created_at REAL, updated_at REAL)"
+        " source TEXT, kind TEXT, confidence REAL, created_at REAL, updated_at REAL, metadata_json TEXT)"
     )
     conn.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, content='memories', content_rowid='id')"
@@ -58,8 +64,8 @@ def make_rag(path: str, rows: list[tuple[str, str, str]]) -> None:
     conn.execute("DELETE FROM memories")
     for namespace, source, text in rows:
         conn.execute(
-            "INSERT INTO memories(namespace, text, source, kind, confidence, created_at, updated_at)"
-            " VALUES(?,?,?,?,?,0,0)",
+            "INSERT INTO memories(namespace, text, source, kind, confidence, created_at, updated_at, metadata_json)"
+            " VALUES(?,?,?,?,?,0,0,NULL)",
             (namespace, text, source, "memory", 0.9),
         )
     conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
@@ -182,6 +188,45 @@ class BatchDTests(unittest.TestCase):
 
         empty = tools.vault_search(self.cfg, "   ")
         self.assertFalse(empty["ok"])
+
+    def test_vault_search_hit_uses_stable_note_id_and_exposes_row_id(self):
+        note = Path(self.cfg.vault_root, "memory/mc_contract.md")
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text(
+            "---\nid: mc_contract\ntitle: Contract test\nstatus: active\ncontent_hash: 0000000000000000000000000000000000000000000000000000000000000000\n---\n"
+            "The test rig has a USB camera and a relay board.\n",
+            encoding="utf-8",
+        )
+        make_rag(
+            self.cfg.local_rag_db,
+            [
+                (
+                    "vault",
+                    "vault:memory/mc_contract.md",
+                    "The test rig has a USB camera and a relay board.",
+                )
+            ],
+        )
+        conn = sqlite3.connect(self.cfg.local_rag_db)
+        try:
+            conn.execute(
+                "UPDATE memories SET metadata_json=? WHERE source='vault:memory/mc_contract.md'",
+                (json.dumps({"memory_id": "mc_contract"}),),
+            )
+            conn.commit()
+            row_id = conn.execute(
+                "SELECT id FROM memories WHERE source='vault:memory/mc_contract.md'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+        hits = tools.vault_search(self.cfg, "test rig")
+        self.assertEqual(hits["total"], 1)
+        hit = hits["results"][0]
+        self.assertEqual(hit["memory_id"], "mc_contract")
+        self.assertEqual(hit["rag_row_id"], str(row_id))
+        self.assertNotEqual(hit["memory_id"], hit["rag_row_id"])
+        self.assertTrue(tools.memory_get(self.cfg, hit["memory_id"])["ok"])
 
     def test_search_degrades_when_db_missing(self):
         result = tools.vault_search(self.cfg, "anything")
@@ -350,6 +395,141 @@ class BatchDTests(unittest.TestCase):
         self.assertFalse(parsed(disabled_ctx.tools["memory_write"]["handler"](
             {"memory_type": "fact", "title": "t", "body": "b"}
         ))["ok"])
+
+
+class HashInvariantTests(unittest.TestCase):
+    """Content hashes stay current across writes, updates, dedup and native sync."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = make_cfg(self.tmp.name)
+        Path(self.cfg.vault_root, "memory").mkdir(parents=True, exist_ok=True)
+        Path(self.cfg.native_memory_dir).mkdir(parents=True, exist_ok=True)
+
+    def _source(self, memory_id):
+        with Ledger(self.cfg.ledger_path) as ledger:
+            return dict(ledger.connect().execute(
+                "SELECT content_hash, bytes, path FROM sources WHERE source_id=?",
+                (memory_id,),
+            ).fetchone())
+
+    def _versions(self, memory_id):
+        with Ledger(self.cfg.ledger_path) as ledger:
+            return [dict(row) for row in ledger.connect().execute(
+                "SELECT seq, status, content_hash FROM versions WHERE memory_id=? ORDER BY seq",
+                (memory_id,),
+            )]
+
+    def test_create_sets_current_source_and_version_hash(self):
+        created = tools.memory_write(self.cfg, "fact", "Delta", "brand new body", source="manual")
+        self.assertTrue(created["ok"])
+        expected = body_hash("brand new body")
+        self.assertEqual(self._source(created["memory_id"])["content_hash"], expected)
+        versions = self._versions(created["memory_id"])
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["status"], "current")
+        self.assertEqual(versions[0]["content_hash"], expected)
+        self.assertEqual(vault.read_note(created["path"]).content_hash, expected)
+
+    def test_update_refreshes_source_row_without_explicit_source_sync(self):
+        created = tools.memory_write(self.cfg, "fact", "Alpha", "first body", project="p", source="manual")
+        self.assertTrue(created["ok"])
+        updated = tools.memory_update(self.cfg, created["memory_id"], created["content_hash"], body="second body")
+        self.assertTrue(updated["ok"])
+        expected = body_hash("second body")
+        source = self._source(created["memory_id"])
+        self.assertEqual(source["content_hash"], expected)
+        self.assertEqual(source["path"], created["path"])
+        versions = self._versions(created["memory_id"])
+        self.assertEqual([v["seq"] for v in versions], [1, 2])
+        self.assertEqual(versions[1]["status"], "current")
+        self.assertEqual(versions[0]["status"], "superseded")
+        self.assertEqual(versions[1]["content_hash"], expected)
+        note = vault.read_note(created["path"])
+        self.assertEqual(note.content_hash, expected)
+        self.assertEqual(note.body, "second body")
+
+    def test_add_version_refreshes_source_row_automatically(self):
+        created = tools.memory_write(self.cfg, "fact", "Beta", "first body", source="manual")
+        note = Path(created["path"])
+        new_body = "direct ledger body"
+        new_hash = body_hash(new_body)
+        old = vault.read_note(note)
+        vault.write_note(str(note), vault.build_note({**old.meta, "content_hash": new_hash}, new_body))
+        with Ledger(self.cfg.ledger_path) as ledger:
+            ledger.add_version(
+                created["memory_id"],
+                seq=2,
+                content_hash=new_hash,
+                bytes=len(new_body.encode("utf-8")),
+                action="update",
+                reason="direct",
+                path=str(note),
+                snapshot=new_body,
+            )
+        self.assertEqual(self._source(created["memory_id"])["content_hash"], new_hash)
+        self.assertEqual(self._versions(created["memory_id"])[-1]["content_hash"], new_hash)
+
+    def test_update_failure_rolls_back_note_and_source(self):
+        created = tools.memory_write(self.cfg, "fact", "Gamma", "first body", source="manual")
+        with mock.patch("memory_center.ledger.Ledger.add_version", side_effect=RuntimeError("ledger unavailable")):
+            failed = tools.memory_update(self.cfg, created["memory_id"], created["content_hash"], body="should not persist")
+        self.assertFalse(failed["ok"])
+        self.assertIn("rolled back", failed["error"])
+        note = vault.read_note(created["path"])
+        self.assertEqual(note.content_hash, created["content_hash"])
+        self.assertEqual(note.body, "first body")
+        self.assertEqual(self._source(created["memory_id"])["content_hash"], created["content_hash"])
+        self.assertEqual(len(self._versions(created["memory_id"])), 1)
+
+    def test_dedup_keeps_one_source_and_one_version(self):
+        first = tools.memory_write(self.cfg, "fact", "Dedup title", "The same body.")
+        self.assertTrue(first["ok"])
+        second = tools.memory_write(self.cfg, "fact", "Different title", "The same body.")
+        self.assertTrue(second["ok"])
+        self.assertFalse(second["created"])
+        self.assertEqual(second["memory_id"], first["memory_id"])
+        self.assertEqual(second["reason"], "already_exists")
+        with Ledger(self.cfg.ledger_path) as ledger:
+            sources = ledger.connect().execute("SELECT COUNT(*) FROM sources").fetchone()[0]
+            versions = ledger.connect().execute(
+                "SELECT COUNT(*) FROM versions WHERE memory_id=?", (first["memory_id"],)
+            ).fetchone()[0]
+        self.assertEqual(sources, 1)
+        self.assertEqual(versions, 1)
+
+    def test_native_sync_updates_existing_note_and_refreshes_source_hash(self):
+        native = Path(self.cfg.native_memory_dir)
+        (native / "MEMORY.md").write_text("Alpha native body.\n\n§\n\nBeta native body.\n", encoding="utf-8")
+        self.cfg.native_sync = {"enabled": True, "max_entries": 200}
+        first = native_sync.sync_native(self.cfg)
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["created"], 2)
+        manifest = json.loads(Path(self.cfg.ledger_path).parent.joinpath("native-sync.json").read_text(encoding="utf-8"))
+        entries = {f"{e['source_file']}:{e['index']}": e for e in manifest["entries"]}
+        alpha_id = entries["MEMORY.md:0"]["memory_id"]
+        beta_id = entries["MEMORY.md:1"]["memory_id"]
+        alpha_path = entries["MEMORY.md:0"]["path"]
+        self.assertEqual(self._source(alpha_id)["content_hash"], body_hash("Alpha native body."))
+        self.assertEqual(self._source(beta_id)["content_hash"], body_hash("Beta native body."))
+
+        (native / "MEMORY.md").write_text("Alpha native revised.\n\n§\n\nBeta native body.\n", encoding="utf-8")
+        second = native_sync.sync_native(self.cfg)
+        self.assertEqual(second["status"], "ok")
+        self.assertGreaterEqual(second["updated"], 1)
+        manifest2 = json.loads(Path(self.cfg.ledger_path).parent.joinpath("native-sync.json").read_text(encoding="utf-8"))
+        entries2 = {f"{e['source_file']}:{e['index']}": e for e in manifest2["entries"]}
+        self.assertEqual(entries2["MEMORY.md:0"]["memory_id"], alpha_id)
+        self.assertEqual(entries2["MEMORY.md:0"]["path"], alpha_path)
+        expected = body_hash("Alpha native revised.")
+        self.assertEqual(self._source(alpha_id)["content_hash"], expected)
+        versions = self._versions(alpha_id)
+        self.assertEqual([v["seq"] for v in versions], [1, 2])
+        self.assertEqual(versions[0]["status"], "superseded")
+        self.assertEqual(versions[1]["content_hash"], expected)
+        self.assertEqual(vault.read_note(alpha_path).content_hash, expected)
+        self.assertEqual(self._source(beta_id)["content_hash"], body_hash("Beta native body."))
 
 
 class BatchEValidationTests(unittest.TestCase):

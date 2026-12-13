@@ -36,6 +36,19 @@ class SearchHit:
     trust: str
     snippet: str
     memory_id: str = ""
+    rag_row_id: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "path": self.path,
+            "score": self.score,
+            "mode": self.mode,
+            "trust": self.trust,
+            "snippet": self.snippet,
+            "memory_id": self.memory_id,
+            "rag_row_id": self.rag_row_id,
+        }
 
 
 @dataclass

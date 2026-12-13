@@ -9,6 +9,7 @@ possible.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -147,6 +148,7 @@ class Ledger:
         session_id: str = "",
         path: str = "",
         snapshot: str = "",
+        source_sync: dict[str, Any] | None = None,
     ) -> int:
         conn = self.connect()
         cur = conn.execute(
@@ -172,6 +174,29 @@ class Ledger:
             "UPDATE versions SET status='superseded' WHERE memory_id=? AND id<>? AND status='current'",
             (memory_id, version_id),
         )
+        # Keep the source row in step with the version we just wrote.  Callers
+        # may supply source_sync (full file bytes/mtime) for explicit control;
+        # otherwise the current file is authoritative whenever a path exists.
+        if source_sync is not None:
+            conn.execute(
+                "UPDATE sources SET content_hash=?, bytes=?, mtime=? WHERE source_id=?",
+                (
+                    source_sync["content_hash"],
+                    int(source_sync["bytes"]),
+                    float(source_sync["mtime"]),
+                    memory_id,
+                ),
+            )
+        elif path:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                stat = None
+            if stat is not None:
+                conn.execute(
+                    "UPDATE sources SET content_hash=?, bytes=?, mtime=? WHERE source_id=?",
+                    (content_hash, stat.st_size, stat.st_mtime, memory_id),
+                )
         conn.commit()
         return version_id
 

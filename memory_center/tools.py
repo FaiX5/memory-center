@@ -69,6 +69,43 @@ def _trust_for_source(source: str, vault_root: str) -> str:
     return "active"
 
 
+def _hit_ids(row: sqlite3.Row, rel: str, cfg: Config) -> tuple[str, str]:
+    """Return (stable note id, RAG row id) for a FTS row.
+
+    ``memory_id`` is the stable Obsidian note id when the row is a vault memory
+    note; ``rag_row_id`` always carries the local_rag primary key.  This keeps
+    ``memory_get``/``memory_update`` working on search results without exposing
+    the rowid as the public identifier.
+    """
+    rag_row_id = str(row["id"])
+    if not rel.startswith("memory/"):
+        return rag_row_id, rag_row_id
+    meta: dict[str, Any] = {}
+    raw = row["metadata_json"] if "metadata_json" in row.keys() else None
+    if raw:
+        try:
+            meta = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except (TypeError, ValueError, AttributeError):
+            meta = {}
+    candidates: list[str] = []
+    note_id = str(meta.get("memory_id") or "").strip()
+    if note_id:
+        candidates.append(note_id)
+    stem = Path(rel).stem
+    if stem:
+        candidates.append(stem)
+    for candidate in dict.fromkeys(candidates):
+        path = cfg.note_path(candidate)
+        if not os.path.isfile(path):
+            continue
+        try:
+            if vault.read_note(path).memory_id == candidate:
+                return candidate, rag_row_id
+        except (OSError, ValueError, KeyError):
+            continue
+    return rag_row_id, rag_row_id
+
+
 def vault_search(
     cfg: Config,
     query: str,
@@ -102,7 +139,7 @@ def vault_search(
         }
     try:
         rows = conn.execute(
-            "SELECT m.id, m.text, m.source, m.kind, m.confidence, bm25(memories_fts) AS rank"
+            "SELECT m.id, m.text, m.source, m.kind, m.confidence, m.metadata_json, bm25(memories_fts) AS rank"
             " FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid"
             " WHERE memories_fts MATCH ? AND m.namespace = ?"
             " ORDER BY rank LIMIT ?",
@@ -137,6 +174,7 @@ def vault_search(
         # operator has explicitly asked for Sessions/ and derived stubs.
         if vault.is_excluded(rel, excludes) and not (include_archives and trust == "archive"):
             continue
+        memory_id, rag_row_id = _hit_ids(row, rel, cfg)
         results.append(
             SearchHit(
                 source=source,
@@ -145,7 +183,8 @@ def vault_search(
                 mode="lexical",
                 trust=trust,
                 snippet=_snippet(scrub(str(row["text"]))),
-                memory_id=str(row["id"]),
+                memory_id=memory_id,
+                rag_row_id=rag_row_id,
             )
         )
         if len(results) >= limit:
@@ -498,7 +537,8 @@ def memory_update(
     snapshot_path = versions_dir / existing.memory_id / f"{existing.content_hash}.md"
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
     vault.write_note(str(snapshot_path), vault.build_note(existing.meta, existing.body))
-    vault.write_note(path, vault.build_note(new_meta, new_body))
+    new_text = vault.build_note(new_meta, new_body)
+    vault.write_note(path, new_text)
     try:
         with Ledger(cfg.ledger_path) as ledger:
             latest = ledger.latest_version(existing.memory_id)

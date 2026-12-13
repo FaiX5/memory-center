@@ -21,7 +21,8 @@
 ```
 memory_center/           package (config, tools, vault, ledger, retriever,
                         indexer, _local_rag, importers, native_sync, types)
-scripts/                 clean-install harness, importers, validators, upgrade
+scripts/                 clean-install harness, importers, validators, upgrade,
+                        hash repair/diagnostic (isolated only)
 tests/                   hermetic unit/integration tests
 dashboard/               plugin_api.py, manifest, compiled dist/ bundle
 docs/                    AUDIT, CONSOLIDATION_PLAN, CROSS_PLATFORM,
@@ -50,7 +51,7 @@ lacks dependencies. No installation into the live plugin is required for tests.
 
 ## 4. Tests
 
-Hermetic suite (50 tests, exit 0, ~6 s):
+Hermetic suite (57 tests, exit 0, ~7.6 s):
 
 ```bash
 cd /home/admin/.hermes/plugins/memory_center
@@ -153,12 +154,19 @@ production drift in `HANDOVER.md`.
 
 - **Indexer says local_rag not discoverable:** set
   `MEMORY_CENTER_LOCAL_RAG_PLUGIN` and re-run; verify `plugin.yaml`/`__init__.py`.
-- **Search hit fails `memory_get`:** expected while MC-DEF-001 is open; use the
-  note id/path stem. Report rather than patching around it in clients.
+- **Search hit fails `memory_get`:** should be fixed by MC-DEF-001; if it
+  occurs, confirm the installed `memory_center/tools.py` and `SearchHit.rag_row_id`
+  contract, then report. Do not patch around it in clients.
 - **No search hits after a write:** check `index_after_write`/worker/scan and
   index status; the note may be queued, not indexed.
 - **Hash WARNs:** ledger/native source hashes may lag edited bodies; RAG hashes
-  are current. Verify retrieval by path, not metadata hash.
+  are current. Verify retrieval by path, not metadata hash. Run
+  `scripts/repair_content_hashes.py` against an isolated ledger/vault copy (dry
+  run first, then `--apply` only on the copy); it never writes vault files or the
+  RAG index. Production metadata must not be repaired outside an approved change.
+- **Content-hash invariant:** `memory_update` should refresh `sources.content_hash`
+  automatically; `HashInvariantTests` and the isolated 5B/5E harnesses cover this.
+  The repair utility is a diagnostic/migration aid, not the implementation.
 - **Dashboard 401/old data:** auth/loopback and stale process; restart is an
   operator action outside the active session.
 - **Stale `__pycache__`/`.bak`/lock files:** outside the plugin; prune only after
@@ -171,3 +179,12 @@ production data, modify Hermes core, restart the gateway from the active session
 or publish/push without approval. Incremental commits, isolated environments,
 and explicit checkpoints. Preserve completed work; do not revert to the old
 backup.
+
+**Mandatory checkpoint rule:** update the authoritative plugin `HANDOVER.md`
+immediately after every numbered point, completed test, fix, or failed attempt
+(not at the end of a task/phase). Record the current task, completed work, test
+evidence, modified files, Git status/commit, blockers, and the exact next action
+so another session can resume without repeating work. Keep the root handover and
+`CHECKPOINTS.md`/`IMPLEMENTATION_PROGRESS.md` synchronized so they do not report
+conflicting statuses. Designate the plugin `HANDOVER.md` as the authoritative
+development checkpoint.
