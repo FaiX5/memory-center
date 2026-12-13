@@ -813,7 +813,8 @@ the 12-point validation matrix, then update ARCHITECTURE/DEVELOPMENT/CHANGELOG.
 production config (`/home/admin/.hermes/config.yaml`) has no override; the
 merge path is opt-in only.
 
-**Commits:** `6784b09` (merge/tools/vault), `94e4534` (tests), `3d2f690` (docs).
+**Commits:** `6784b09` (merge/tools/vault), `94e4534` (tests), and the final
+docs commit (see `git log`).
 
 **Implementation.**
 - `memory_center/merge.py` (canonical, in repo; external helper deleted):
