@@ -111,6 +111,15 @@ def _job_status(cfg: Config, job_id: int) -> str:
         return str(row["status"])
 
 
+COMPACTION_SUMMARY_TEXT = (
+    "These are the user's actual words and override any paraphrase of them above.)\n"
+    "## Context Recovery\n"
+    "The 19 compacted message(s) remain fully preserved in session history.\n"
+    "[STILL IN PROGRESS — this is the active request, restated after the compaction boundary.]\n"
+    "Taurus is 3 years old. My sister Ana lives in Lisbon.\n"
+)
+
+
 class AutomaticExtractionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path("/tmp/mc6f1-test")
@@ -228,6 +237,83 @@ class AutomaticExtractionTests(unittest.TestCase):
 
         self.assertEqual(len(_results(self.cfg)), 0)
         self.assertEqual(len(list(iter_notes(self.cfg.memory_root()))), 0)
+
+    def test_compaction_summary_is_not_extracted_as_memory(self):
+        self._enqueue(COMPACTION_SUMMARY_TEXT)
+        _drain(self.cfg)
+
+        self.assertEqual(_results(self.cfg), [])
+        self.assertEqual(len(list(iter_notes(self.cfg.memory_root()))), 0)
+        text = _all_text(self.cfg)
+        self.assertNotIn("## Context Recovery", text)
+        self.assertNotIn("My sister Ana lives in Lisbon", text)
+
+    def test_compaction_metadata_skips_summary_and_old_copy_but_keeps_authorised_text(self):
+        conn = sqlite3.connect(self.cfg.state_db)
+        conn.execute("ALTER TABLE messages ADD COLUMN _compressed_summary INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, compacted) "
+            "VALUES ('s1','user',?,?,1,0)",
+            (COMPACTION_SUMMARY_TEXT, time.time() + 500),
+        )
+        summary_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, compacted) "
+            "VALUES ('s1','user',?,?,0,1)",
+            ("My sister Ana lives in Lisbon.\nTaurus is 3 years old.\n", time.time() + 501),
+        )
+        old_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, compacted) "
+            "VALUES ('s1','user','Taurus is a cat.',?,0,0)",
+            (time.time() + 502,),
+        )
+        normal_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.commit()
+        conn.close()
+
+        self._enqueue(COMPACTION_SUMMARY_TEXT, message_id=summary_id)
+        self._enqueue("My sister Ana lives in Lisbon.\nTaurus is 3 years old.\n", message_id=old_id)
+        self._enqueue("Taurus is a cat.", message_id=normal_id)
+        _drain(self.cfg)
+
+        pairs = {(r["fact_key"], r["value"]) for r in _results(self.cfg)}
+        self.assertIn(("species", "cat"), pairs)
+        self.assertFalse(("location", "Lisbon") in pairs)
+        self.assertFalse(("age", "3 years") in pairs)
+        self.assertFalse(("relation", "sister") in pairs)
+        text = _all_text(self.cfg)
+        self.assertNotIn("## Context Recovery", text)
+        self.assertNotIn("Lisbon", text)
+        self.assertIn("cat", text)
+
+    def test_recovery_scan_skips_compaction_metadata(self):
+        conn = sqlite3.connect(self.cfg.state_db)
+        conn.execute("DELETE FROM messages")
+        conn.execute("ALTER TABLE messages ADD COLUMN _compressed_summary INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, compacted) "
+            "VALUES ('s1','user','Taurus is a cat.',?,0,0)",
+            (time.time() + 100,),
+        )
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, compacted) "
+            "VALUES ('s1','user','My sister Ana lives in Lisbon.\nTaurus is 3 years old.\n',?,0,1)",
+            (time.time() + 101,),
+        )
+        conn.commit()
+        conn.close()
+
+        result = recovery_scan(self.cfg, limit=100)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result.get("queued"), 1, result)
+        self.assertEqual(result.get("skipped"), 1, result)
+        _drain(self.cfg)
+        text = _all_text(self.cfg)
+        self.assertIn("cat", text)
+        self.assertNotIn("Lisbon", text)
 
     def test_duplicate_content_creates_only_one_note(self):
         mid = self._enqueue("Taurus is a cat.")

@@ -342,6 +342,16 @@ def _pronoun_subject(token: str, aliases: dict[str, str]) -> str:
     return aliases.get(token, token)
 
 
+def _is_compaction_summary(text: str) -> bool:
+    """Return True for Hermes context/compaction summary blocks.
+
+    These are internal rollups/restatements, not user-authored facts. Extracting
+    them created description memories containing prompt text and marker lines.
+    """
+    markers = ("## Context Recovery", "[STILL IN PROGRESS", "compacted message(s)")
+    return any(marker in text for marker in markers)
+
+
 def extract_facts(
     text: str,
     *,
@@ -358,6 +368,8 @@ def extract_facts(
     """
     raw = " ".join((text or "").replace("’", "'").split())
     if not raw:
+        return []
+    if _is_compaction_summary(raw):
         return []
     if _SENSITIVE_RE.search(raw):
         # Do not copy the secret.  The merge layer quarantines a marker and
@@ -649,22 +661,68 @@ def extract_facts(
     return out[:max_facts]
 
 
-def _job_payload(job: dict[str, Any], cfg: Config) -> tuple[str, int, float | None]:
-    """Read the user message from state.db by message ID (never from the ledger)."""
+def _message_metadata_columns(conn: sqlite3.Connection) -> set[str]:
+    """Return the message metadata columns this schema actually has."""
+    try:
+        return {str(row["name"]) for row in conn.execute("PRAGMA table_info(messages)")}
+    except sqlite3.Error:
+        return set()
+
+
+def _select_message_payload(conn: sqlite3.Connection) -> str:
+    """Select content/timestamp plus available compression metadata.
+
+    Production Hermes carries ``_compressed_summary``/``compacted`` on the
+    message row.  When those columns are absent (older or synthetic schemas)
+    the text marker in extraction stays the fallback; metadata is used
+    wherever the database provides it.
+    """
+    columns = _message_metadata_columns(conn)
+    selected = ["content", "timestamp"]
+    for column in ("_compressed_summary", "compacted"):
+        if column in columns:
+            selected.append(column)
+    return ", ".join(selected)
+
+
+def _is_superseded_or_compression(row: sqlite3.Row | dict) -> bool | None:
+    """True for a compaction/superseded row, None when metadata is absent.
+
+    ``_compressed_summary`` marks the generated summary itself; ``compacted``
+    marks a message folded into that summary.  Either is not an authored fact.
+    """
+    keys = set(row.keys())
+    if "_compressed_summary" not in keys and "compacted" not in keys:
+        return None
+    if "_compressed_summary" in keys and int(row["_compressed_summary"] or 0):
+        return True
+    if "compacted" in keys and int(row["compacted"] or 0):
+        return True
+    return False
+
+
+def _job_payload(job: dict[str, Any], cfg: Config) -> tuple[str, int, float | None, bool | None]:
+    """Read the user message and its metadata from state.db by message ID."""
     message_id = int(job.get("message_id") or 0)
     if message_id <= 0:
-        return "", 0, None
+        return "", 0, None, None
     conn = _readonly_state_db(cfg)
     if conn is None:
-        return "", message_id, None
+        return "", message_id, None, None
     try:
         row = conn.execute(
-            "SELECT content, timestamp FROM messages WHERE id=? AND role='user' LIMIT 1",
+            f"SELECT {_select_message_payload(conn)} FROM messages "
+            "WHERE id=? AND role='user' LIMIT 1",
             (message_id,),
         ).fetchone()
         if row is None:
-            return "", message_id, None
-        return str(row["content"] or ""), message_id, row["timestamp"]
+            return "", message_id, None, None
+        return (
+            str(row["content"] or ""),
+            message_id,
+            row["timestamp"],
+            _is_superseded_or_compression(row),
+        )
     finally:
         conn.close()
 
@@ -758,6 +816,7 @@ def recovery_scan(cfg: Config, *, limit: int = 200) -> dict[str, Any]:
     if conn is None:
         return {"ok": False, "error": "state.db not available", "queued": 0}
     queued = 0
+    skipped = 0
     try:
         ensure_initialized(cfg)
         with Ledger(cfg.ledger_path) as ledger:
@@ -778,8 +837,9 @@ def recovery_scan(cfg: Config, *, limit: int = 200) -> dict[str, Any]:
                 }
             finally:
                 lconn.close()
+        payload_columns = _select_message_payload(conn)
         rows = conn.execute(
-            "SELECT m.id, m.session_id, m.content, m.timestamp "
+            f"SELECT m.id, m.session_id, {payload_columns} "
             "FROM messages m "
             "WHERE m.role='user' "
             "AND (? = 0 OR (m.timestamp IS NOT NULL AND m.timestamp >= ?)) "
@@ -788,6 +848,10 @@ def recovery_scan(cfg: Config, *, limit: int = 200) -> dict[str, Any]:
         ).fetchall()
         for row in rows:
             message_id = int(row["id"])
+            if _is_superseded_or_compression(row) is True:
+                # Compaction metadata wins over any text markers.
+                skipped += 1
+                continue
             if message_id in job_ids:
                 continue
             session_id = str(row["session_id"] or "")
@@ -804,19 +868,35 @@ def recovery_scan(cfg: Config, *, limit: int = 200) -> dict[str, Any]:
             )
             if result.get("ok"):
                 queued += 1
-        return {"ok": True, "queued": queued, "scanned": len(rows)}
+        return {
+            "ok": True,
+            "queued": queued,
+            "scanned": len(rows),
+            "skipped": skipped,
+        }
     finally:
         conn.close()
 
 
 def _process_job(cfg: Config, job: dict[str, Any]) -> dict[str, Any]:
-    text, message_id, timestamp = _job_payload(job, cfg)
+    text, message_id, timestamp, superseded = _job_payload(job, cfg)
     if not text or message_id <= 0:
         return {
             "job_id": int(job["id"]),
             "status": "failed",
             "error": "source message unavailable in state.db",
             "results": [],
+        }
+    if superseded is True:
+        # The row is a generated compaction summary or a folded-old copy.
+        # Record the skip in the job result so the checkpoint advances and the
+        # text marker below is never the only evidence.
+        return {
+            "job_id": int(job["id"]),
+            "status": "ok",
+            "message_id": int(message_id),
+            "results": [],
+            "skipped": "compressed_summary_or_superseded",
         }
     facts = extract_facts(
         text,
