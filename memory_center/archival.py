@@ -532,12 +532,29 @@ def archive_session(
 
     # Keep the fallback lexical index in step with the archive.  Failures are
     # non-fatal: the next lookup detects the mtime/size change and indexes it.
+    # Record the index outcome in archive_index so the row is not left stuck
+    # at not_indexed after the index step has actually run.
     try:
         from . import transcript_index
 
         transcript_index.upsert_files(cfg, [transcript_path, summary_path, card_path])
-    except Exception:  # noqa: BLE001 - archival already committed
-        log.debug("transcript index update failed for %s", session_id, exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - archival already committed
+        log.warning("transcript index update failed for %s: %s", session_id, exc)
+        ledger.set_index_status(
+            session_id,
+            status="not_indexed",
+            attempts=1,
+            indexed_at=None,
+            error=str(exc),
+        )
+    else:
+        ledger.set_index_status(
+            session_id,
+            status="indexed",
+            attempts=1,
+            indexed_at=time.time(),
+            error="",
+        )
 
     result = ArchiveResult(
         session_id=session_id,

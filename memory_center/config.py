@@ -233,10 +233,21 @@ def load_config(config: dict | None = None) -> "Config":
     """Merge operator settings over defaults.
 
     ``config`` is the plugins.entries.memory_center block from config.yaml when
-    loaded by Hermes; tests pass an explicit mapping. Missing sections are
-    tolerated. Path overrides also come from environment variables (see
-    _ENV_PATH_OVERRIDES); no secret values are read.
+    loaded by Hermes; tests pass an explicit mapping.  When the block carries a
+    ``settings`` mapping, that nested operator settings block is flattened for
+    the merge; a flat mapping (the previous direct-call format) continues to
+    work unchanged.  Missing sections are tolerated.  Path overrides also come
+    from environment variables (see _ENV_PATH_OVERRIDES); no secret values are
+    read.
     """
+    if isinstance(config, dict) and isinstance(config.get("settings"), dict):
+        # Hermes passes the plugins.entries.memory_center block, whose operator
+        # settings live under "settings".  Flatten that block so the nested
+        # session_archive/automatic_extraction/indexer settings are actually
+        # read, while keeping any top-level keys as overrides.  The flat
+        # settings mapping used by older callers remains valid.
+        base = {k: v for k, v in config.items() if k != "settings"}
+        config = _deep_merge(base, config["settings"])
     raw = _deep_merge(DEFAULTS, config or {})
     raw.update(_env_overrides())
     manifest = os.environ.get("MEMORY_CENTER_INDEX_MANIFEST")

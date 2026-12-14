@@ -52,6 +52,12 @@ def scrub(value: str) -> str:
     # Replace whole matches: key names are not worth keeping, token values must never survive.
     for pattern in _PATTERNS:
         out = pattern.sub("<redacted>", out)
+    # The LiteRT tokenizer has no vocabulary entry for these mathematical
+    # double-angle brackets; embedding them raises "unknown token but unk_id
+    # is missing".  Strip them before the embedder so quoted glyphs do not
+    # break a card's index.
+    for ch in ("\u27ea", "\u27eb", "\u27ec", "\u27ed"):
+        out = out.replace(ch, "")
     return out
 
 
