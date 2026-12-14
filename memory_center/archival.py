@@ -70,12 +70,12 @@ class ArchiveResult:
 
 
 def _expand_path(value: str | None, cfg: Config) -> Path:
-    text = str(value or "").strip()
-    if text.startswith("@hermes@/"):
-        text = str(cfg.hermes_root / text[len("@hermes@/") :])
-    elif text.startswith("@hermes@"):
-        text = str(cfg.hermes_root / text[len("@hermes@") :])
-    return Path(text).expanduser()
+    # Reuse the config resolver so @hermes@ resolves from HERMES_HOME even
+    # when the Config object has no standalone hermes_root attribute.
+    from .config import _expand_path as _config_expand_path
+
+    _ = cfg  # retained for call-site compatibility
+    return Path(_config_expand_path(value or ""))
 
 
 def _state_db_path(cfg: Config, configured: str | None = None) -> Path:
@@ -289,7 +289,7 @@ def _render_transcript(
 ) -> str:
     title = scrub(str(session.get("title") or "Hermes session"))
     sid = str(session.get("id") or "")
-    created = _iso(session.get("created_at"))
+    created = _iso(session.get("created_at") or session.get("started_at"))
     updated = _iso(session.get("updated_at") or session.get("last_activity_at"))
     transcript = [m for m in messages if not m.get("is_summary")]
     lines = [
@@ -366,7 +366,7 @@ def _build_index_card(
 ) -> str:
     title = scrub(str(session.get("title") or "Hermes session"))
     sid = str(session.get("id") or "")
-    created = _iso(session.get("created_at"))
+    created = _iso(session.get("created_at") or session.get("started_at"))
     updated = _iso(session.get("updated_at") or session.get("last_activity_at"))
     summaries = [m for m in messages if m.get("is_summary")]
     if summaries:
@@ -407,7 +407,7 @@ def archive_session(
     ``*.summaries.md`` sidecar and in the archive FTS table.
     """
     cfg = cfg or load_config()
-    ledger = ledger or Ledger(cfg)
+    ledger = ledger or Ledger(cfg.ledger_path)
     archive_cfg = cfg.session_archive or {}
     include_tool_output = bool(archive_cfg.get("include_tool_output", False))
     state_db = state_db or _state_db_path(cfg)
@@ -572,7 +572,7 @@ def scan_state_archives(
     Bounded by ``max_sessions`` so a large backlog cannot block a drain.
     """
     cfg = cfg or load_config()
-    ledger = ledger or Ledger(cfg)
+    ledger = ledger or Ledger(cfg.ledger_path)
     state_db = state_db or _state_db_path(cfg)
     if not state_db.exists():
         return {"ok": False, "error": f"Hermes state.db not found: {state_db}", "scanned": 0, "enqueued": 0}
@@ -606,6 +606,20 @@ def scan_state_archives(
         target = max(1, int(max_sessions))
         pagesize = max(50, target * 10)
         offset = 0
+        # Production Hermes state.db uses started_at/last_activity_at; older
+        # fixtures use created_at/updated_at. Order by whichever metadata
+        # columns exist instead of assuming one schema.
+        session_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        order_parts = [
+            f"MAX(s.{col}) DESC"
+            for col in ("last_activity_at", "started_at", "updated_at", "created_at")
+            if col in session_cols
+        ]
+        order_parts.append("MAX(s.id) DESC")
+        order_by = ", ".join(order_parts)
         # The old implementation applied LIMIT max_sessions before checking
         # which sessions already had an archive index. Once the newest 20 were
         # archived, the next scan returned the same 20, skipped all of them,
@@ -615,11 +629,10 @@ def scan_state_archives(
         # latching onto the same page.
         while len(enqueued) < target:
             page = conn.execute(
-                "SELECT s.id AS session_id, s.title AS title, s.created_at AS created_at,"
-                " s.updated_at AS updated_at, COUNT(m.id) AS message_count,"
-                " MAX(m.id) AS last_message_id"
+                "SELECT s.id AS session_id, s.title AS title,"
+                " COUNT(m.id) AS message_count, MAX(m.id) AS last_message_id"
                 " FROM sessions s LEFT JOIN messages m ON m.session_id=s.id"
-                " GROUP BY s.id ORDER BY s.updated_at DESC, s.created_at DESC, s.rowid DESC"
+                f" GROUP BY s.id ORDER BY {order_by}"
                 " LIMIT ? OFFSET ?",
                 (pagesize, offset),
             ).fetchall()
@@ -666,7 +679,7 @@ class ArchiveWorker:
         clock=time.time,
     ):
         self.cfg = cfg or load_config()
-        self.ledger = ledger or Ledger(cfg)
+        self.ledger = ledger or Ledger(cfg.ledger_path)
         self.state_db = state_db or _state_db_path(self.cfg)
         self.vault_root = vault_root or _vault_root(self.cfg)
         self.clock = clock
@@ -808,7 +821,7 @@ def run_archive_worker(
     if not bool(worker_cfg.get("enabled", False)):
         return {"ok": False, "enabled": False, "processed": 0, "results": []}
     if ledger is None:
-        ledger = Ledger(cfg)
+        ledger = Ledger(cfg.ledger_path)
     worker = ArchiveWorker(cfg, ledger)
     max_seconds = float(max_seconds if max_seconds is not None else worker_cfg.get("max_seconds", 20.0))
     limit = int(limit if limit is not None else worker_cfg.get("max_sessions_per_run", 2))
