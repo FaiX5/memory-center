@@ -277,6 +277,30 @@ def _dedicated_note(cfg: Config, fact: Fact) -> Note | None:
     return None
 
 
+def _candidate_notes(candidates: Iterable[Any]) -> list[Note]:
+    """Normalize entity-resolution candidates to Note objects.
+
+    ``_resolve_entity`` returns ``(score, Note)`` tuples; callers may also pass
+    bare Notes or ``(Note, score)`` pairs.  Quarantine must never iterate a
+    tuple as if it were a Note, which previously raised
+    ``AttributeError: 'tuple' object has no attribute 'memory_id'`` and left
+    the ambiguous fact unrecorded.
+    """
+    notes: list[Note] = []
+    for item in candidates or []:
+        if isinstance(item, Note):
+            notes.append(item)
+            continue
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            first, second = item
+            if isinstance(first, Note):
+                notes.append(first)
+            elif isinstance(second, Note):
+                notes.append(second)
+            continue
+    return notes[:5]
+
+
 def _quarantine(
     cfg: Config,
     fact: Fact,
@@ -288,8 +312,10 @@ def _quarantine(
     path = os.path.join(cfg.vault_root, "quarantine", digest[:16] + ".md")
     candidate_text = ""
     if candidates:
+        # Tolerate both (score, Note) and (Note, score) tuple shapes.
+        normalized = _candidate_notes(candidates)
         candidate_text = "\n".join(
-            f"- {note.memory_id} — {note.title}" for note in list(candidates)[:5]
+            f"- {note.memory_id} — {note.title}" for note in normalized[:5]
         )
     body = (
         "## Quarantine\n\n"
@@ -332,7 +358,7 @@ def _quarantine(
                 "quarantine",
                 actor="extraction",
                 memory_id=meta["id"],
-                detail={"reason": reason, "fact": fact.as_dict(), "candidates": [n.memory_id for n in (candidates or [])]},
+                detail={"reason": reason, "fact": fact.as_dict(), "candidates": [n.memory_id for n in _candidate_notes(candidates)]},
             )
         return {
             "action": "quarantined",

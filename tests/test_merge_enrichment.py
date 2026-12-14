@@ -455,6 +455,20 @@ class MergeEnrichmentTest(unittest.TestCase):
             self.assertGreaterEqual(int(latest["seq"]), 2)
         self.assertTrue((Path(self.cfg.versions_root()) / memory_id / f"{old_hash}.md").exists())
 
+    def test_partial_partial_entities_quarantine_without_tuple_error(self) -> None:
+        """Two partial-entity gaps must quarantine both, not raise a tuple unpack."""
+        self._create("Taurus the cat", "Taurus the cat is a cat.")
+        self._create("Taurus the dog", "Taurus the dog is a dog.")
+        before = [n.body for n in self._notes()]
+        self._auto("Taurus is 3 years old.")
+        qdir = Path(self.cfg.vault_root) / "quarantine"
+        qnotes = list(qdir.glob("*.md"))
+        self.assertTrue(qnotes, "expected a quarantine note for the ambiguous partial entity")
+        text = "\n".join(p.read_text(encoding="utf-8") for p in qnotes)
+        self.assertIn("Taurus the cat", text)
+        self.assertIn("Taurus the dog", text)
+        self.assertEqual(before, [n.body for n in self._notes()])
+
     # -- 14. no external implementation copy in the repo ---------------------
     def test_no_external_merge_copy_in_repo(self) -> None:
         root = Path(__file__).resolve().parents[1]
