@@ -348,7 +348,17 @@ def _is_compaction_summary(text: str) -> bool:
     These are internal rollups/restatements, not user-authored facts. Extracting
     them created description memories containing prompt text and marker lines.
     """
-    markers = ("## Context Recovery", "[STILL IN PROGRESS", "compacted message(s)")
+    markers = (
+        "[CONTEXT COMPACTION",
+        "This is a handoff from a previous context window",
+        "⟪HERMES-CONTEXT-COMPRESSION",
+        "⟮HERMES-CONTEXT-COMPRESSION",
+        "These are the user's actual words and override any paraphrase",
+        "## Context Recovery",
+        "[STILL IN PROGRESS",
+        "compacted message(s)",
+        "[PRIOR CONTEXT",
+    )
     return any(marker in text for marker in markers)
 
 

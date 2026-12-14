@@ -20,7 +20,9 @@ from memory_center.extraction import (
     ensure_initialized,
     process_one,
     recovery_scan,
+    start_worker,
     stats,
+    stop_worker,
 )
 from memory_center.hooks import configure as configure_hooks
 from memory_center.hooks import post_llm_call
@@ -287,6 +289,133 @@ class AutomaticExtractionTests(unittest.TestCase):
         self.assertNotIn("## Context Recovery", text)
         self.assertNotIn("Lisbon", text)
         self.assertIn("cat", text)
+
+    def test_mid_message_compression_marker_is_not_extracted(self):
+        self._enqueue(
+            "Context: ⟪HERMES-CONTEXT-COMPRESSION: "
+            "1,813 of 2,417 chars omitted here by Hermes's context compressor.⟫"
+        )
+        _drain(self.cfg)
+
+        self.assertEqual(_results(self.cfg), [])
+        self.assertEqual(len(list(iter_notes(self.cfg.memory_root()))), 0)
+
+    def test_context_compaction_header_is_not_extracted_without_metadata(self):
+        self._enqueue(
+            "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted "
+            "into the summary below.\n"
+            "These are the user's actual words and override any paraphrase of them above.)\n"
+            "## Context Recovery\n"
+            "The 19 compacted message(s) remain fully preserved in session history.\n"
+            "Taurus is a cat.\n"
+        )
+        _drain(self.cfg)
+
+        self.assertEqual(_results(self.cfg), [])
+        self.assertEqual(len(list(iter_notes(self.cfg.memory_root()))), 0)
+
+    def test_failed_job_is_not_auto_reprocessed_by_recovery_scan(self):
+        conn = sqlite3.connect(self.cfg.state_db)
+        cur = conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) "
+            "VALUES (?,?,?,?)",
+            ("s1", "user", "Taurus is a cat.", time.time() + 200),
+        )
+        failed_mid = int(cur.lastrowid)
+        cur.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?,?,?,?)",
+            ("s1", "user", "My friend Sam lives in Cairo.", time.time() + 201),
+        )
+        new_mid = int(cur.lastrowid)
+        conn.commit()
+        conn.close()
+
+        self._enqueue("Taurus is a cat.", message_id=failed_mid)
+        with Ledger(self.cfg.ledger_path) as ledger:
+            conn = ledger.connect()
+            conn.execute(
+                "UPDATE extraction_jobs SET status='failed', attempts=? WHERE message_id=?",
+                (int(self.cfg.automatic_extraction["max_attempts"]), failed_mid),
+            )
+            conn.commit()
+            conn.close()
+
+        result = recovery_scan(self.cfg, limit=100)
+        self.assertGreaterEqual(int(result.get("queued", 0)), 1, result)
+
+        with Ledger(self.cfg.ledger_path) as ledger:
+            conn = ledger.connect()
+            rows = conn.execute(
+                "SELECT message_id, status FROM extraction_jobs ORDER BY id"
+            ).fetchall()
+            conn.close()
+        failed_jobs = [r for r in rows if r["message_id"] == failed_mid]
+        self.assertEqual(len(failed_jobs), 1)
+        self.assertEqual(failed_jobs[0]["status"], "failed")
+        self.assertTrue(any(r["message_id"] == new_mid for r in rows))
+
+        _drain(self.cfg)
+        self.assertIn("Sam", _all_text(self.cfg))
+
+    def test_worker_enabled_does_not_reprocess_failed_job(self):
+        conn = sqlite3.connect(self.cfg.state_db)
+        cur = conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) "
+            "VALUES (?,?,?,?)",
+            ("s1", "user", "Taurus is a cat.", time.time() + 300),
+        )
+        assert cur.lastrowid is not None
+        failed_mid = int(cur.lastrowid)
+        cur.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?,?,?,?)",
+            ("s1", "user", "My friend Sam lives in Cairo.", time.time() + 301),
+        )
+        assert cur.lastrowid is not None
+        new_mid = int(cur.lastrowid)
+        conn.commit()
+        conn.close()
+
+        self._enqueue("Taurus is a cat.", message_id=failed_mid)
+        with Ledger(self.cfg.ledger_path) as ledger:
+            conn = ledger.connect()
+            conn.execute(
+                "UPDATE extraction_jobs SET status='failed', attempts=? WHERE message_id=?",
+                (int(self.cfg.automatic_extraction["max_attempts"]), failed_mid),
+            )
+            conn.commit()
+            conn.close()
+
+        self.cfg.automatic_extraction["worker_enabled"] = True
+        self.cfg.automatic_extraction["poll_seconds"] = 0.2
+        self.assertTrue(start_worker(self.cfg))
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                with Ledger(self.cfg.ledger_path) as ledger:
+                    conn = ledger.connect()
+                    row = conn.execute(
+                        "SELECT status FROM extraction_jobs WHERE message_id=?",
+                        (new_mid,),
+                    ).fetchone()
+                    conn.close()
+                if row is not None and row["status"] == "done":
+                    break
+                time.sleep(0.1)
+        finally:
+            stop_worker()
+
+        with Ledger(self.cfg.ledger_path) as ledger:
+            conn = ledger.connect()
+            rows = conn.execute(
+                "SELECT message_id, status FROM extraction_jobs ORDER BY id"
+            ).fetchall()
+            conn.close()
+        failed_jobs = [r for r in rows if r["message_id"] == failed_mid]
+        self.assertEqual(len(failed_jobs), 1)
+        self.assertEqual(failed_jobs[0]["status"], "failed")
+        self.assertTrue(
+            any(r["message_id"] == new_mid and r["status"] == "done" for r in rows)
+        )
 
     def test_recovery_scan_skips_compaction_metadata(self):
         conn = sqlite3.connect(self.cfg.state_db)

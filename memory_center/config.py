@@ -247,7 +247,9 @@ def load_config(config: dict | None = None) -> "Config":
         # read, while keeping any top-level keys as overrides.  The flat
         # settings mapping used by older callers remains valid.
         base = {k: v for k, v in config.items() if k != "settings"}
-        config = _deep_merge(base, config["settings"])
+        # Top-level keys are explicit overrides and must win over the nested
+        # settings block; otherwise a mixed config silently ignores them.
+        config = _deep_merge(config["settings"], base)
     raw = _deep_merge(DEFAULTS, config or {})
     raw.update(_env_overrides())
     manifest = os.environ.get("MEMORY_CENTER_INDEX_MANIFEST")
