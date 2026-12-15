@@ -13,8 +13,9 @@ id and `rag_row_id` carries the local_rag primary key separately.
 `HashInvariantTests` and the isolated 5B/5E harnesses. Two integrity-metadata
 WARNs remain: 10/38 non-ledger native-mirror notes carry a source hash instead
 of a body hash (expected migration artifacts), and the pre-repair snapshot shows
-2/27 ledger rows that the repair utility corrects on `/tmp` copies. No restart,
-deploy, publish, sync, or production write.
+2/27 ledger rows that the repair utility corrects on `/tmp` copies. No restart or production write; publish completed 2026-12-16.
+
+**Publish record (2026-12-16):** Published to GitHub as FaiX5/memory-center, private. Code HEAD 6d116fa, tag production-2026-12-15, 64 tracked files, no runtime DB or secret files. This documents-only commit follows.
 
 **Scope freeze:** No semantic retrieval enhancements, dashboard redesign, or
 other unrelated feature development was undertaken. The dashboard bundle is
@@ -40,7 +41,7 @@ This is documented production drift, not a code defect.
 **Local Git:** commits include `17c65d7` (clean-install harness binary fix)
 and `2942d0c` (Task 1/2 fix, hash invariants, docs); the final documentation
 checkpoint commit contains this file. Code HEAD is the final checkpoint commit.
-Clean tree; no remote configured.
+Clean tree; remote origin is https://github.com/FaiX5/memory-center.git (private). Code HEAD 6d116fa was pushed 2026-12-16; this documents-only commit follows.
 
 ---
 
