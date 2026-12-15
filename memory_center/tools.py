@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import projects as pt
+from . import secret_auth
+from . import secret_vault
 from . import vault
 from .config import Config, _expand_path, load_config
 from .ledger import Ledger
@@ -26,6 +28,10 @@ from .types import Note, SearchHit, SearchResult
 MAX_BODY_CHARS = 20000
 MAX_SNIPPET_CHARS = 400
 FTS_MAX_TERMS = 16
+_CONTENT_TYPE_RE = re.compile(
+    r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+/[!#$%&'*+\-.^_`|~0-9A-Za-z+]+"
+    r"(?:[ \t]*;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^;\r\n]*)*"
+)
 
 
 def _cfg(cfg: Config | None = None) -> Config:
@@ -786,6 +792,25 @@ SCHEMA_MEMORY_GET = {
     "additionalProperties": False,
 }
 
+SCHEMA_SECRET_LIST = {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": False,
+}
+
+SCHEMA_SECRET_USE = {
+    "type": "object",
+    "properties": {
+        "grant_id": {"type": "string", "description": "Opaque grant id issued by the operator"},
+        "url": {"type": "string", "description": "Request URL, bound to the grant origin and path prefix"},
+        "body": {"type": "string", "description": "Optional request body"},
+        "content_type": {"type": "string", "description": "Optional Content-Type (default application/json)"},
+    },
+    "required": ["grant_id", "url"],
+    "additionalProperties": False,
+}
+
 SCHEMA_HISTORY_SEARCH = {
     "type": "object",
     "properties": {
@@ -1334,6 +1359,107 @@ def memory_get_handler(memory_id: str = "") -> dict[str, Any]:
     return memory_get_tool(_cfg(), memory_id=memory_id)
 
 
+# -- Secret Vault tool surface -------------------------------------------------
+# Saving/updating/deleting credentials is intentionally a CLI/TUI operation
+# (secret_entry), never an LLM tool: a tool parameter would put the plaintext
+# into the model context and potentially into the transcript.  The assistant
+# may only consume an operator-issued grant and receive redacted output.
+
+
+def _secret_cfg(cfg: Config | None = None) -> Config:
+    cfg = cfg or _cfg()
+    if not cfg.enabled:
+        raise PermissionError("memory_center is disabled")
+    if not cfg.secret_vault.get("enabled", False):
+        raise PermissionError("secret vault is disabled")
+    if not cfg.secret_vault.get("allow_assistant_run", False):
+        raise PermissionError("credential usage is disabled; an operator must enable allow_assistant_run")
+    return cfg
+
+
+def secret_list_handler(cfg: Config | None = None) -> dict[str, Any]:
+    """Return secret metadata only.  Values and plaintext are never returned."""
+    cfg = cfg or _cfg()
+    if not cfg.enabled:
+        return {"ok": False, "error": "memory_center is disabled"}
+    if not cfg.secret_vault.get("enabled", False):
+        return {"ok": False, "error": "secret vault is disabled"}
+    try:
+        items = secret_vault.list_meta(cfg)
+    except Exception:
+        # Fail closed without leaking path/key details.
+        return {"ok": False, "error": "vault unavailable"}
+    return {
+        "ok": True,
+        "count": len(items),
+        "items": [
+            {
+                "handle": item.handle,
+                "kind": item.kind,
+                "label": item.label,
+                "username": getattr(item, "username", ""),
+                "created_at": item.created_at,
+                "updated_at": item.updated_at,
+                "last_used_at": item.last_used_at,
+                "use_count": item.use_count,
+            }
+            for item in items
+        ],
+    }
+
+
+def secret_use_handler(
+    cfg: Config | None = None,
+    grant_id: str = "",
+    url: str = "",
+    body: str = "",
+    content_type: str = "application/json",
+) -> dict[str, Any]:
+    """Use one operator-issued grant for one request.
+
+    ``grant_id`` is opaque; the handle, method, origin, path, header and
+    prefix are bound server-side.  The response body is truncated and
+    redacted before it reaches the model.
+    """
+    try:
+        cfg = _secret_cfg(cfg)
+        if not grant_id:
+            return {"ok": False, "error": "grant_id is required"}
+        if not url:
+            return {"ok": False, "error": "url is required"}
+        # Validate the body/content-type before consuming a use, so a malformed
+        # request cannot burn a grant.
+        if body and any(ch in body for ch in ("\r", "\n")):
+            return {"ok": False, "error": "body contains control characters"}
+        if body and not _CONTENT_TYPE_RE.fullmatch(content_type or ""):
+            return {"ok": False, "error": "invalid content type"}
+        grant = secret_auth.get_grant(cfg, grant_id)
+        if grant is None:
+            return {"ok": False, "error": "unknown grant"}
+        # Authorize and consume atomically before making the request.
+        consumed = secret_auth.consume_and_check(
+            cfg,
+            grant_id=grant_id,
+            handle=grant.handle,
+            url=url,
+            method=grant.method,
+            body=body,
+        )
+        return secret_auth.execute_granted_request(
+            cfg,
+            consumed,
+            url=url,
+            body=body,
+            content_type=content_type,
+        )
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc)}
+    except secret_auth.GrantDenied:
+        return {"ok": False, "error": "grant denied"}
+    except Exception:
+        return {"ok": False, "error": "request failed"}
+
+
 def project_create_handler(name: str = "", summary: str = "") -> dict[str, Any]:
     return pt.create(_cfg().projects_db, name=name, summary=summary)
 
@@ -1496,4 +1622,25 @@ def register_tools(ctx) -> None:
         project_list_handler,
         {"status": {"type": "string", "description": "active|paused|blocked|done"}},
         [],
+    )
+    _register(
+        ctx,
+        "secret_list",
+        "List encrypted secret metadata (labels, usernames, handles, timestamps). Never returns secret values.",
+        secret_list_handler,
+        {},
+        [],
+    )
+    _register(
+        ctx,
+        "secret_use",
+        "Make one request with an operator-issued grant. The grant id is opaque; the secret is injected server-side into the bound header. Response bodies are truncated and redacted.",
+        secret_use_handler,
+        {
+            "grant_id": {"type": "string", "description": "Opaque grant id issued by the operator"},
+            "url": {"type": "string", "description": "Request URL, bound to the grant origin and path prefix"},
+            "body": {"type": "string", "description": "Optional request body"},
+            "content_type": {"type": "string", "description": "Optional Content-Type (default application/json)"},
+        },
+        ["grant_id", "url"],
     )

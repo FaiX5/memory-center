@@ -19,6 +19,7 @@ import time
 from typing import Any
 
 from . import tools, native_sync
+from . import secret_auth, secret_vault
 
 try:  # optional: the unified retriever is stdlib-only, but stay fail-open
     from . import retriever as _retriever
@@ -44,10 +45,27 @@ _LEDGER_RECENT_EVENTS = 200
 def configure(cfg: Config) -> None:
     global _active
     _active = cfg
+    _secret_precheck(cfg)
 
 
 def _cfg() -> Config | None:
     return _active
+
+
+def _secret_precheck(cfg: Config) -> None:
+    """Install log redaction and tighten grant permissions before the turn.
+
+    Never reads a secret. Fail-open: logging must not break the turn.
+    """
+    try:
+        # Activate the vault config and its redaction cache before installing
+        # the filter.  install_log_filter() alone leaves _ACTIVE_CFG unset,
+        # which would make the filter a no-op and let plaintext through.
+        secret_vault.configure(cfg)
+        secret_vault.install_log_filter()
+        secret_auth.harden_grants_dir(cfg)
+    except Exception as exc:
+        log.warning("secret vault precheck skipped: %s", exc)
 
 
 def _user_message(kwargs: dict[str, Any]) -> str:
@@ -230,6 +248,7 @@ def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
         return ""
     if not cfg.pre_llm.get("enabled", True):
         return ""
+    _secret_precheck(cfg)
     # Keep the vault mirror fresh before retrieval, but never let it block the turn.
     _sync_native(cfg, cfg.pre_llm.get("native_sync_budget_s", 1.0))
     message = _user_message(kwargs)

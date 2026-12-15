@@ -10,16 +10,13 @@ normal log records: :func:`redact_text` replaces known values with
 ``{{SECRET:handle}}`` placeholders, and a logging filter scrubs them from
 records before they reach a handler.
 
-Threat model / limits:
-  * Protects the vault at rest if the host filesystem is compromised only
-    partially (the key must also be stolen).
-  * The value is available to any process running as the same user while the
-    gateway is running (environment of a child process).
-  * The assistant/LLM must not be told the plaintext.  Tools accept a handle
-    and run a command with the value in an isolated environment; tool results
-    and LLM output are redacted before they are returned.
-  * CLI/TUI traffic does not go through the gateway hooks, so the vault is
-    not applied there.  Use the gateway for automatic capture.
+Credential use is restricted to an operator-issued grant in
+:mod:`memory_center.secret_auth` (allowlisted origin/method/path and an
+explicit ``allow_assistant_run`` flag).  There is deliberately no arbitrary
+shell or command execution path: a tool may make one HTTP request with the
+credential injected into a fixed header/body, and nothing else.  Local
+entry/update/delete is a CLI/TUI operation that prompts for the value
+without echoing it.
 """
 
 from __future__ import annotations
@@ -32,6 +29,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets as _pysecrets
@@ -82,6 +80,9 @@ class SecretItem:
     updated_at: float
     last_used_at: Optional[float]
     use_count: int
+    # Non-secret operator metadata (username/account name).  Optional so
+    # pre-existing encrypted entries still decrypt without migration.
+    username: str = ""
 
 
 @dataclasses.dataclass
@@ -93,6 +94,7 @@ class SecretMeta:
     updated_at: float
     last_used_at: Optional[float]
     use_count: int
+    username: str = ""
 
 
 def _now() -> float:
@@ -334,12 +336,14 @@ class Vault:
         items: list[SecretItem],
         vault_path: str,
         key_path: str,
+        writable: bool = True,
     ) -> None:
         self.fernet = fernet
         self.hmac_key = hmac_key
         self.items = items
         self.vault_path = vault_path
         self.key_path = key_path
+        self.writable = writable
 
     def handle_for(self, value: str) -> str:
         return _handle_for_key(self.hmac_key, value)
@@ -354,6 +358,8 @@ class Vault:
         return self.by_handle(self.handle_for(value))
 
     def commit(self) -> None:
+        if not self.writable:
+            raise VaultError("secret vault is not writable")
         blobs = []
         for item in self.items:
             payload = json.dumps(dataclasses.asdict(item), separators=(",", ":"), ensure_ascii=False)
@@ -457,10 +463,19 @@ def _load_unlocked(cfg: dict, *, create_missing: bool = False) -> Vault:
     key_path = cfg["key_path"]
     if not os.path.exists(vault_path):
         if not create_missing:
-            # A missing vault is an empty store.  The key may still be absent;
-            # callers that need a read can use this, callers that need to write
-            # should pass create_missing=True or call add() first.
-            return Vault(Fernet(b""), b"\x00" * 32, [], vault_path, key_path)
+            # A missing vault is an empty read-only store.  Use a throwaway
+            # Fernet so reads/list cannot crash; commit() is explicitly
+            # refused because a missing key means the caller cannot safely
+            # create one (add/update/remove pass create_missing=True).
+            throwaway = Fernet(Fernet.generate_key())
+            return Vault(
+                throwaway,
+                os.urandom(32),
+                [],
+                vault_path,
+                key_path,
+                writable=False,
+            )
     if not os.path.exists(key_path):
         if not create_missing:
             raise VaultError(f"secret vault key not found: {key_path}")
@@ -480,7 +495,7 @@ def _load_unlocked(cfg: dict, *, create_missing: bool = False) -> Vault:
     for index, blob in enumerate(data["items"]):
         try:
             payload = fernet.decrypt(blob.encode("ascii"))
-            item = dataclasses.dataclasses.decode(SecretItem, json.loads(payload))
+            item = SecretItem(**json.loads(payload))
         except (InvalidToken, ValueError, KeyError, TypeError) as exc:
             raise VaultError(f"secret vault item {index} is corrupt or undecryptable") from exc
         if not item.handle.startswith(HANDLE_PREFIX):
@@ -518,6 +533,7 @@ def add(
     *,
     label: str = "",
     kind: str = "manual",
+    username: str = "",
 ) -> str:
     """Store *value* and return its handle.  Idempotent per value."""
     if not value:
@@ -529,6 +545,8 @@ def add(
         if existing is not None:
             existing.label = label or existing.label
             existing.kind = kind or existing.kind
+            if username:
+                existing.username = username
             existing.updated_at = _now()
             if existing.last_used_at is None:
                 existing.last_used_at = existing.updated_at
@@ -544,10 +562,11 @@ def add(
             updated_at=_now(),
             last_used_at=None,
             use_count=0,
+            username=username or "",
         )
         vault.items.append(item)
         vault.commit()
-        return item.handle
+        return handle
 
 
 def get(cfg: Any, handle: str) -> Optional[str]:
@@ -571,9 +590,97 @@ def list_meta(cfg: Any) -> list[SecretMeta]:
                 updated_at=item.updated_at,
                 last_used_at=item.last_used_at,
                 use_count=item.use_count,
+                username=getattr(item, "username", ""),
             )
             for item in vault.items
         ]
+
+
+def _revoke_grants_for_handle(cfg: Any, handle: str) -> int:
+    """Revoke grants bound to *handle* after a vault commit.
+
+    The vault owns the encrypted store; grants live separately.  If revocation
+    fails, the old handle is gone from the vault, so those grants fail closed
+    rather than continue to work.
+    """
+    try:
+        from . import secret_auth
+
+        return secret_auth.revoke_for_handle(cfg, handle)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "could not revoke grants for handle after vault change; old handle is no longer available"
+        )
+        return 0
+
+
+def update(
+    cfg: Any,
+    handle: str,
+    value: Optional[str] = None,
+    *,
+    label: Optional[str] = None,
+    kind: Optional[str] = None,
+    username: Optional[str] = None,
+) -> str:
+    """Replace a secret's value (or update metadata only) and return its handle.
+
+    Handles are HMACs of the value, so a changed value necessarily gets a new
+    handle; operators and grants must use the returned handle.  Existing
+    usage metadata is carried forward.  Grants bound to the old handle are
+    revoked after the commit, and the old handle fails closed immediately.
+    """
+    with _locked(_cfg_dict(cfg)):
+        vault = _load(cfg)
+        old = vault.by_handle(handle)
+        if old is None:
+            raise VaultError("unknown secret handle")
+        if value is None:
+            # Metadata-only: no re-encryption, handle unchanged.  Grants stay
+            # valid because the credential itself is unchanged.
+            if label is None and kind is None and username is None:
+                return handle
+            if label is not None:
+                old.label = label
+            if kind is not None:
+                old.kind = kind or old.kind
+            if username is not None:
+                old.username = username
+            old.updated_at = _now()
+            vault.commit()
+            return handle
+        if not value:
+            raise VaultError("cannot store an empty secret")
+        new_handle = vault.handle_for(value)
+        now = _now()
+        if new_handle == handle:
+            if label is not None:
+                old.label = label
+            if kind is not None:
+                old.kind = kind or old.kind
+            if username is not None:
+                old.username = username
+            old.updated_at = now
+            vault.commit()
+            return handle
+        item = SecretItem(
+            handle=new_handle,
+            kind=kind if kind is not None else old.kind,
+            label=old.label if label is None else label,
+            value=value,
+            created_at=old.created_at,
+            updated_at=now,
+            last_used_at=old.last_used_at,
+            use_count=old.use_count,
+            username=old.username if username is None else username,
+        )
+        vault.items = [
+            item for item in vault.items if item.handle not in (handle, new_handle)
+        ]
+        vault.items.append(item)
+        vault.commit()
+        _revoke_grants_for_handle(cfg, handle)
+        return new_handle
 
 
 def remove(cfg: Any, handle: str) -> bool:
@@ -585,6 +692,7 @@ def remove(cfg: Any, handle: str) -> bool:
         if len(vault.items) == before:
             return False
         vault.commit()
+        _revoke_grants_for_handle(cfg, handle)
         return True
 
 
@@ -618,6 +726,50 @@ def configure(cfg: Any) -> None:
         _LOG_CACHE["at"] = 0.0
 
 
+class _RedactingLogFilter(logging.Filter):
+    """Scrub known secret values from every log record before handlers see it.
+
+    Fail closed: if the vault exists but cannot be read/decrypted, the record
+    is dropped instead of being emitted unredacted.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        cfg = _ACTIVE_CFG
+        if cfg is None:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            # A record we cannot format safely must not reach a handler
+            # unredacted; drop it rather than risk leaking a secret.
+            return False
+        try:
+            entries = _log_entries(cfg)
+        except Exception:
+            # Fail closed: a logging filter that cannot redact must suppress the
+            # record rather than emit it unredacted.
+            return False
+        redacted = redact_text(message, entries)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        # Tracebacks and stack text can embed the same values; redact them too.
+        if record.exc_info and not record.exc_text:
+            try:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:
+                record.exc_text = None
+        if record.exc_text:
+            redacted_exc = redact_text(record.exc_text, entries)
+            if redacted_exc != record.exc_text:
+                record.exc_text = redacted_exc
+        if record.stack_info:
+            redacted_stack = redact_text(record.stack_info, entries)
+            if redacted_stack != record.stack_info:
+                record.stack_info = redacted_stack
+        return True
+
+
 def _cache_key(cfg_dict: dict) -> tuple:
     vault_path = cfg_dict["vault_path"]
     key_path = cfg_dict["key_path"]
@@ -630,9 +782,9 @@ def _cache_key(cfg_dict: dict) -> tuple:
 
 def _log_entries(cfg: Any) -> list[tuple[str, str]]:
     cfg_dict = _cfg_dict(cfg)
-    if not cfg_dict.get("enabled", False):
-        return []
-    refresh = float(cfg_dict.get("log_filter_refresh_seconds", 60))
+    # Do not skip redaction when the feature is disabled: an existing vault
+    # must still be scrubbed from logs if it is ever enabled or re-enabled.
+    refresh = float(cfg_dict.get("log_filter_refresh_seconds", 0))
     key = _cache_key(cfg_dict)
     now = time.monotonic()
     with _LOG_LOCK:
@@ -655,150 +807,31 @@ def _log_entries(cfg: Any) -> list[tuple[str, str]]:
     return entries
 
 
-class _VaultLogFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        if _ACTIVE_CFG is None:
-            return True
-        cfg_dict = _cfg_dict(_ACTIVE_CFG)
-        if not cfg_dict.get("enabled", False):
-            return True
-        try:
-            entries = _log_entries(_ACTIVE_CFG)
-            text = record.getMessage()
-            redacted = redact_text(text, entries)
-            if redacted != text:
-                record.msg = redacted
-                record.args = ()
-            return True
-        except Exception:
-            # Fail closed: do not emit a record we cannot redact.
-            return False
-
-
 def install_log_filter(logger: Optional[logging.Logger] = None) -> None:
+    """Install the process-wide redaction filter once.
+
+    *logger* is accepted for backward compatibility.  A filter on the root
+    logger alone does not cover records emitted by child loggers, so the filter
+    is also attached to the root logger's current handlers.  Records handled by
+    handlers added after installation are not covered; install this before the
+    application attaches its handlers.
+    """
     global _LOG_FILTER_INSTALLED
     if _LOG_FILTER_INSTALLED:
         return
-    import logging
-
-    target = logger or logging.getLogger()
-    target.addFilter(_VaultLogFilter())
+    redaction = _RedactingLogFilter()
+    root = logging.getLogger()
+    root.addFilter(redaction)
+    for handler in root.handlers:
+        handler.addFilter(redaction)
+    # Cover the fallback handler when no handlers are configured.
+    last_resort = getattr(logging, "lastResort", None)
+    if last_resort is not None:
+        try:
+            last_resort.addFilter(redaction)
+        except Exception:
+            pass
     _LOG_FILTER_INSTALLED = True
-
-
-# ---------------------------------------------------------------------------
-# Staging / pending state for gateway interception
-# ---------------------------------------------------------------------------
-
-_STAGING: dict[tuple[str, str, str], dict[str, Any]] = {}
-_PENDING: dict[tuple[str, str], dict[str, Any]] = {}
-_STATE_LOCK = threading.Lock()
-
-
-def _prune_staging(ttl: float) -> None:
-    now = time.monotonic()
-    with _STATE_LOCK:
-        for key in [k for k, v in _STAGING.items() if float(v.get("expires", 0)) <= now]:
-            _STAGING.pop(key, None)
-        while len(_STAGING) > 200:
-            # Evict the oldest expiry.
-            oldest = min(_STAGING, key=lambda k: _STAGING[k].get("expires", 0))
-            _STAGING.pop(oldest, None)
-
-
-def _prune_pending(ttl: float) -> None:
-    now = time.monotonic()
-    with _STATE_LOCK:
-        for key in [k for k, v in _PENDING.items() if float(v.get("expires", 0)) <= now]:
-            _PENDING.pop(key, None)
-
-
-def stage(
-    key: tuple[str, str, str],
-    values: Sequence[tuple[str, str, str]],
-    ttl_seconds: float = 600,
-) -> None:
-    """Store intercepted secrets keyed by (platform, chat_id, message_id)."""
-    _prune_staging(ttl_seconds)
-    with _STATE_LOCK:
-        _STAGING[key] = {
-            "values": list(values),
-            "expires": time.monotonic() + float(ttl_seconds),
-        }
-
-
-def pop_staged(key: tuple[str, str, str]) -> Optional[list[tuple[str, str, str]]]:
-    _prune_staging(0)
-    with _STATE_LOCK:
-        entry = _STAGING.pop(key, None)
-    if entry is None:
-        return None
-    if float(entry.get("expires", 0)) <= time.monotonic():
-        return None
-    return entry.get("values")  # type: ignore[return-value]
-
-
-def commit_staged(cfg: Any, key: tuple[str, str, str]) -> bool:
-    """Add all staged values to the vault, then remove the staging entry.
-
-    If any write fails, the staging entry is restored so the caller can retry.
-    """
-    values = pop_staged(key)
-    if values is None:
-        return False
-    try:
-        for handle, value, kind in values:
-            add(cfg, value, label=handle, kind=kind or "manual")
-    except Exception:
-        # Restore for a retry; the entry's original expiry is lost but the
-        # staging window is still short and bounded.
-        stage(key, values, ttl_seconds=60)
-        raise
-    return True
-
-
-def set_pending(
-    chat_key: tuple[str, str],
-    name: str,
-    ttl_seconds: float = 120,
-) -> None:
-    _prune_pending(ttl_seconds)
-    with _STATE_LOCK:
-        _PENDING[chat_key] = {
-            "name": name,
-            "expires": time.monotonic() + float(ttl_seconds),
-        }
-
-
-def pop_pending(chat_key: tuple[str, str]) -> Optional[str]:
-    """Return the pending secret label, consuming it.  The value is the next
-    message text supplied by the caller."""
-    _prune_pending(0)
-    with _STATE_LOCK:
-        entry = _PENDING.pop(chat_key, None)
-    if entry is None:
-        return None
-    if float(entry.get("expires", 0)) <= time.monotonic():
-        return None
-    return str(entry.get("name", ""))
-
-
-def peek_pending(chat_key: tuple[str, str]) -> Optional[str]:
-    _prune_pending(0)
-    with _STATE_LOCK:
-        entry = _PENDING.get(chat_key)
-    if entry is None:
-        return None
-    if float(entry.get("expires", 0)) <= time.monotonic():
-        with _STATE_LOCK:
-            _PENDING.pop(chat_key, None)
-        return None
-    return str(entry.get("name", ""))
-
-
-def clear_pending(chat_key: tuple[str, str]) -> None:
-    with _STATE_LOCK:
-        _PENDING.pop(chat_key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -836,69 +869,13 @@ def run_secret_command(
     timeout: int = 30,
     cwd: Optional[str] = None,
 ) -> dict:
-    """Run *command* with one secret in an isolated environment.
+    """Refuse arbitrary command execution with a credential.
 
-    The command sees ``MEMORY_CENTER_SECRET`` (and, for JSON values,
-    ``MEMORY_CENTER_SECRET_<KEY>``).  Output is redacted before it is returned.
+    Kept only as an explicit denial so any stale caller fails closed instead
+    of gaining a shell with the secret in its environment.  Use an
+    operator-issued grant with :mod:`memory_center.secret_auth` instead.
     """
-    import subprocess
-
-    if not re.fullmatch(r"sec_[0-9a-f]{16}", handle or ""):
-        return {"ok": False, "error": "invalid secret handle"}
-    try:
-        value = get(cfg, handle)
-    except Exception as exc:
-        return {"ok": False, "error": f"cannot read secret: {exc}"}
-    if value is None:
-        return {"ok": False, "error": "unknown secret handle"}
-    if not command or not command.strip():
-        return {"ok": False, "error": "empty command"}
-
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
-        "HOME": os.environ.get("HOME", "/root"),
-        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-        "TERM": os.environ.get("TERM", "dumb"),
-        "MEMORY_CENTER_SECRET": value,
-        "MEMORY_CENTER_SECRET_HANDLE": handle,
-    }
-    # For JSON values, expose individual keys.  This is convenient for
-    # ``curl -H "Authorization: Bearer $MEMORY_CENTER_SECRET_API_KEY"``.
-    try:
-        parsed = json.loads(value)
-    except (ValueError, TypeError):
-        parsed = None
-    if isinstance(parsed, dict):
-        for key, item in parsed.items():
-            if isinstance(item, str):
-                env_name = "MEMORY_CENTER_SECRET_" + re.sub(r"[^A-Za-z0-9]+", "_", key).upper()
-                env[env_name] = item
-
-    try:
-        completed = subprocess.run(
-            ["/bin/bash", "-c", command],
-            env=env,
-            cwd=cwd or None,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=max(1, min(int(timeout), 120)),
-        )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "command timed out", "handle": handle}
-    except Exception as exc:
-        return {"ok": False, "error": f"command failed: {exc}", "handle": handle}
-
-    output = (completed.stdout or "") + (("\n" + completed.stderr) if completed.stderr else "")
-    redacted = redact_text(output, all_values(cfg))
-    return {
-        "ok": completed.returncode == 0,
-        "handle": handle,
-        "exit_code": completed.returncode,
-        "stdout": redacted if completed.returncode == 0 else "",
-        "stderr": "" if completed.returncode == 0 else redacted,
-        "output": redacted,
-        "duration_ms": 0,  # filled by the tool wrapper if useful
-    }
+    raise PermissionError(
+        "arbitrary command execution with credentials is disabled; "
+        "use secret_use with an operator-issued grant"
+    )

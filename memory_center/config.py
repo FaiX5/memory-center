@@ -212,7 +212,16 @@ DEFAULTS: dict[str, Any] = {
         "min_value_length": 1,
         "staging_ttl_seconds": 600,
         "pending_ttl_seconds": 120,
-        "log_filter_refresh_seconds": 60,
+        "log_filter_refresh_seconds": 0,
+        # Credential use: off by default.  An operator must set this to true
+        # in the plugin block (never in a prompt) before the assistant may
+        # consume a grant.  Grants are also origin/method/path/header bound.
+        "allow_assistant_run": False,
+        "allow_private_origins": False,
+        "grants_path": "@hermes@/secrets/grants.json",
+        "max_request_body_chars": 100000,
+        "max_response_chars": 20000,
+        "request_timeout_seconds": 15,
     },
 }
 
@@ -318,6 +327,8 @@ class Config:
             self.secret_vault["vault_path"] = _expand_path(self.secret_vault["vault_path"])
         if self.secret_vault.get("key_path"):
             self.secret_vault["key_path"] = _expand_path(self.secret_vault["key_path"])
+        if self.secret_vault.get("grants_path"):
+            self.secret_vault["grants_path"] = _expand_path(self.secret_vault["grants_path"])
         self.history_search = copy.deepcopy(self.history_search)
 
     @classmethod

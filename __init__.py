@@ -65,7 +65,7 @@ def _settings(ctx: Any) -> dict:
             value = None
         if value is not None:
             raw[key] = value
-    for group in ("pre_llm", "write", "indexer", "history_search", "automatic_extraction", "session_archive"):
+    for group in ("pre_llm", "write", "indexer", "history_search", "automatic_extraction", "session_archive", "secret_vault"):
         try:
             value = ctx.get_config(group)
         except Exception:
@@ -142,6 +142,23 @@ def register(ctx: Any) -> dict:
         handler=_wrap(tools.history_search_tool),
         description="Explicitly invoke bounded lexical search over conversation messages and optional vault transcripts. Read-only; snippets only, capped by config. Automatic retrieval never calls this.",
         emoji="🔎",
+    )
+
+    ctx.register_tool(
+        name="secret_list",
+        toolset="memory_center",
+        schema=tools.SCHEMA_SECRET_LIST,
+        handler=_wrap(tools.secret_list_handler),
+        description="List encrypted secret metadata (labels, usernames, handles, timestamps). Never returns secret values.",
+        emoji="🔐",
+    )
+    ctx.register_tool(
+        name="secret_use",
+        toolset="memory_center",
+        schema=tools.SCHEMA_SECRET_USE,
+        handler=_wrap(tools.secret_use_handler),
+        description="Make one request with an operator-issued grant. The grant id is opaque; the secret is injected server-side into the bound header. Response bodies are truncated and redacted.",
+        emoji="🔐",
     )
 
     def _project_schema(name: str, description: str, properties: dict, required: list[str]) -> dict:
