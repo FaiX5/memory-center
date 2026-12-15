@@ -1275,3 +1275,132 @@ If the user session lacks the systemd user bus: `export XDG_RUNTIME_DIR=/run/use
 - The five-note data quarantine is reversible; no other contaminated records were deleted or modified.
 - No new features/architectural changes/unnecessary optimization; no extra databases/index rebuild; U+27EA/U+27EB remain only in pre-existing summaries/cards and the committed redaction patch applies to new/updated text.
 - Next mandatory work: encrypted Secret Vault and dashboard repairs/enhancements.
+
+### 16.13 — Corrective acceptance, quarantine approval and automatic extraction enablement (2026-12-14)
+
+#### 16.13.1 — Acceptance and commit preservation
+
+- Operator accepted the 16.12 corrective validation package: full suite 97/97 OK, config harness 15/15 PASS with 0 failures, no open code defects.
+- Verified: `bbc8986c0cbe1d1b4390168ec692c5ef96970445` is an ancestor of `HEAD`; `e77aa49bf7e9a114ec2d95965c1153f3d16d2ce9` is `HEAD`; worktree clean. No reset, rebase, amend, history rewrite, commit deletion or branch surgery.
+- Preservation: lightweight tag `phase6-accepted-20261214` → `e77aa49`; bundle `/home/admin/.hermes/backups/memory-center-phase6-accepted-20261214.bundle` (705,838 B, `git bundle verify` OK, 12 refs, complete history). Both commits remain reachable and untouched.
+
+#### 16.13.2 — Five contaminated notes retained in quarantine (operator approval)
+
+- The five notes remain in `/home/admin/AI/Obsidian/quarantine/` with their original fact bodies and the quarantine frontmatter added by the 2026-12-14T21:42:08/09 quarantine action. None were deleted; the only write was the quarantine frontmatter at that time. All are absent from `/home/admin/AI/Obsidian/memory/`.
+- File evidence (path, bytes, SHA-256 from the ledger and re-verified on disk): `mc_3627bb86da03ce89` 801 B `350c2acbc5c87f365780ba3f65f5229fa4a05f9c02f1d2e811e361eda1de85f7`; `mc_3c32683e79cfc44f` 764 B `d3df2e52c7dc33644f6da1e685c69ffce4218f069b204796cf081592205ae6e5`; `mc_475fd353aa945e52` 825 B `6315fde600cd5482ecf1c72dd8b541146954d790a4ffdff35c2ab57e68dc4d00`; `mc_753eec04663eb8f8` 905 B `9f22d042fe8dd54378cd48b556838cc5246b954385fe9e4ef8e168fb04304361`; `mc_faa949cec4120016` 800 B `2d88f203fbef69b5a7e3938f3ded4c9805ccd7da77a4c52bbb89687cade69bb4`.
+- Ledger quarantine rows 24-28 match the current files (bytes and SHA-256); the earlier pre-quarantine sizes/hashes in a previous revision of this section are superseded. `extraction_results` has 31 quarantined rows across 23 distinct memory IDs. Four of the five (`3627`, `475f`, `753e`, `faa9`) have quarantined extraction rows; `mc_3c32683e79cfc44f` is present through the quarantine file/path and ledger row only (no extraction-result row), which is consistent with its provenance.
+- Current frontmatter is `trust: "manual"`, `status: quarantined`, reason “Compaction summary provenance; extracted by prior worker; note is a compression marker, not a durable fact.” §16.12’s `trust: low` note is stale; the actual files carry `manual`. No other contaminated records were deleted or modified. Retention is deliberate and reversible; do not delete on a future cleanup without explicit approval.
+
+#### 16.13.3 — Automatic extraction and worker enabled via prepared patch
+
+- Prepared patch `/home/admin/.hermes/backups/re-enable-automatic-extraction-20261214.patch`, 422 B, SHA256 `5340de25bb2a377271fab876c2c6849773d01e7b0b182e794190476c0688965c`; it changes only `plugins.entries.memory_center.settings.automatic_extraction.enabled` and `worker_enabled` from `false` to `true`.
+- Pre-apply verification: live config SHA256 `0949c81d7389744dd30de3ff4a6205aa0bbbb547429d01a8089553be4c69c600`, identical to `config.yaml.pre-re-enable-automatic-extraction-20261214T132947Z`; `patch --dry-run` on the live config exited 0; the live config differed from the re-enable backup only on lines 88-91 (`enabled`, `worker_enabled`); config harness `/tmp/config_check2.py` passed 15/15 including `LIVE_AUTO_DISABLED`.
+- Rollback copy created: `/home/admin/.hermes/backups/config.yaml.pre-automatic-extraction-enable-20261214T183856Z`, SHA256 `0949c81d7389744dd30de3ff4a6205aa0bbbb547429d01a8089553be4c69c600` (pre-change config, disabled).
+- Applied with `patch -p0 /home/admin/.hermes/config.yaml < re-enable-automatic-extraction-20261214.patch`; live SHA256 is now `dd920083bf0ed5a41aadafa4b4ac978239839276cae9fdcaea8fc387ac02e2bc`, exactly the pre-disable automatic-extraction-enabled config. Diff versus the rollback copy is exactly two lines (`false`→`true` on `enabled` and `worker_enabled`); YAML parses; both flags are `True`; `session_archive.enabled` remains `True`.
+- The running gateway still predates `bbc8986` and still has the old in-memory config/worker settings. No restart or reload was performed by this session; the operator will restart manually. After restart, verify the live process reports the enabled flags and that the worker starts; then run the six-point live validation.
+
+#### 16.13.4 — Root HANDOVER update and restart/validation handoff
+
+- Root `/home/admin/HANDOVER.md` was updated at 2026-12-14 with a full section recording the accepted corrective validation, commit preservation/tag/bundle, the five quarantined notes, the patch/rollback hashes, the exact restart commands, and the six-point validation plan. The plugin notes above are the plugin-specific detail.
+- Exact external restart commands, to be run as `admin` from a separate SSH/shell (not inside a Hermes chat):
+  ```bash
+  systemctl --user restart hermes-gateway.service
+  systemctl --user show hermes-gateway.service \
+    -p ActiveState -p SubState -p MainPID -p NRestarts -p ExecMainStartTimestamp
+  journalctl --user -u hermes-gateway.service -n 120 --no-pager
+  ```
+  Expected: `ActiveState=active`, `SubState=running`, a new `ExecMainStartTimestamp` after the restart, and a new MainPID (the pre-restart PID was 1406, started 2026-12-14 20:47:19 +04 by systemd / 20:47:33 +04 by the process, before `bbc8986`). No restart or reload was performed by this session; the operator will restart manually.
+- The six-point validation has been completed from existing outputs: points 1–3 and 6 PASS; 4 and 5 PARTIAL; Phase 6 remains open, not frozen. The archive-worker and latency-baseline gaps are recorded in 16.13.6. No further point 1–3/6 re-runs are needed.
+- After Phase 6 closes, proceed to the encrypted Secret Vault and dashboard repairs/enhancements with no additional architecture changes.
+
+#### 16.13.5 — Live validation points 1–2 confirmed (2026-12-14)
+
+- Point 1 — **PASS.** Ordinary conversation saved a durable fact without “remember”: `/home/admin/AI/Obsidian/memory/mc_fd6b5f50ec9ee779.md` (“Pet: TestComet the cat”) exists and is searchable via `/memories` and `/search`. Synthetic, non-sensitive fact.
+- Point 2 — **PASS.** Follow-ups enriched the same canonical note with no duplicate: one TestComet note carries facts from `msg:37185`, `msg:37209`, and `msg:37229`.
+- Live extraction worker confirmed in PID 1428: `/tmp/pyspy1428b.txt:268` shows thread `memory-center-extraction` idle in `worker_loop` at `memory_center/extraction.py:1010` with `cfg: <Config>`; `hooks.py:470` only starts that path when `automatic_extraction.enabled` is true.
+- Points 3–6 completed in 16.13.6; Phase 6 remains open (4 and 5 PARTIAL).
+
+#### 16.13.6 — Live validation points 3–6 and Phase 6 status (2026-12-15)
+
+**Status: points 3–6 completed from existing outputs. Point 3 PASS; point 4 PARTIAL (transcript/card exist and are searchable, but automatic continuation/freshness fails); point 5 PARTIAL (worker idle/non-blocking, but no before-enable latency baseline); point 6 PASS. Phase 6 remains OPEN and is NOT frozen: the “all six pass” condition is not met. No freeze, no Secret Vault work, no restart, no deletions, no new test memories, no config/commit changes.**
+
+**Pre-checks run:**
+- `/tmp/mc_state.py` executed; output saved to `/tmp/mc_state_now.txt`. It reports the TestComet note exists (977 B), 10 recent extraction jobs done, MarkerTest/ZQ7MARKER zero `extraction_results`/`extraction_jobs` rows, 41 memory files / 26 quarantine files, and gateway MainPID 1428 alive.
+- Previously generated outputs inspected: `/tmp/mc_p1.txt`, `/tmp/mc_p2.txt`, `/tmp/mc_p3.txt`, `/tmp/mc_fresh.txt`, `/tmp/mc_marker.txt`, `/tmp/mc_marker2.txt`, `/tmp/mc_latency_live.txt`, `/tmp/mc_archive_manual.txt`, `/tmp/mc_p4b.txt`, `/tmp/mc_hist4.txt`.
+- Read-only fresh checks: `archive_jobs` 163 done / 16 pending; `archive_index` 164 rows; 223541 row indexed with `message_count 946`, `last_message_id 37639`, `indexed_at 2026-12-14T20:13:48Z`; latest 223541 job id 456 still `pending` with `message_count 1044`, `last_message_id 37723`, worker `archive-c2853d58`, `updated_at 2026-12-14T20:23:39Z`; checkpoint `last_message_id 37639`.
+- Gateway PID 1428 has no `hermes-archive-worker` thread; `/tmp/pyspy1428c.txt` shows only `memory-center-indexer` (1970) and `memory-center-extraction` (1971), both idle. The manual drain used the on-disk fixed worker, not the live process.
+
+**Point 3 — PASS (fresh-session retrieval).**
+- `/tmp/mc_p3.txt` (fresh session `local-304c756ffcfe4cfd16482e1700e6cc2cad717d8502fc5aa8c2c64b919457258f`) returns: “TestComet is your cat — 5 years old, as of today. Known preference: warm windowsills (it likes to have one available). That’s all I have on file for TestComet — nothing more in the vault about them.”
+- `/tmp/mc_fresh.txt` (fresh session `local-1e7451e9366f3993a09218598d2e9b6ed332faefedc8ec6620b276ed3e7205d6`) returns the same consolidated facts: cat, 5 years, warm windowsill, with an explicit “nothing else” limit.
+- The canonical note `mc_fd6b5f50ec9ee779` carries facts from `msg:37185` (pet/age), `msg:37209` (warm windowsill), and `msg:37229` (warm windowsills). Both fresh sessions return the consolidated note; no fabricated breed/name origin/temperament. Minor wording glitch: the second answer says “no name details” even though it names TestComet; the facts themselves are correct.
+- **Verdict: PASS.** Fresh retrieval works; no new memory required for this point.
+
+**Point 4 — PARTIAL (transcript/card exist and are searchable; automatic continuation/freshness fails).**
+- `/tmp/mc_hist4.txt` (`history_search` “TestComet” after the archive rebuild): `ok:true`, counts `messages: 10`, `transcripts: 10`, `state_db_ok: true`, `transcripts_ok: true`. `message_hits` include the current session `20261214_223541_288e4bcc` (msg ids 37641, 37613, 37606, 37620, 37599, 37595, 37594, 37580, 37561, 37589) and `local-333a6db1...` (TestComet oneshot). Every current-session `message_hit` is flagged `archived: false`; the search is satisfied from the state DB/history index, not the archive. `transcript_hits` include `Sessions/Hermes/20261214_223541_288e4bcc.md` (94 matches) and `.summaries.md` (319 matches), plus the TestComet oneshot transcript/summaries.
+- `/tmp/mc_archive_manual.txt` records the manual drain at `2026-12-14T20:13:45Z`: 10 sessions processed, including 223541, with transcript/summary/index paths, 946 messages, 14 summaries, 2.58 s, and content/summary/index hashes. `/tmp/mc_p4b.txt` (pre-drain, 20:10:52Z) shows 20 `archive_index` rows, 10 pending `archive_jobs`, and no 223541 row; after the drain the 223541 row exists.
+- Current artifacts: transcript `/home/admin/AI/Obsidian/Sessions/Hermes/20261214_223541_288e4bcc.md` 377,823 B with 946 `### message` markers; summaries 1,167,072 B; `_index` card 6,215 B. All three exist and are readable. The `history_search` result confirms the 946-message transcript/summaries are searchable.
+- **Continuity gap:** the live session has grown past the archived snapshot. The latest 223541 `archive_jobs` row (id 456) is `pending` with `message_count 1044` / `last_message_id 37723`, while `archive_index` and the transcript file are 946 / 37639. `archive_checkpoint` is also 37639. The gateway has no archive worker thread; only the manual drain processed 946 messages. The tail after 37639 (latest job row 37723; 84 message-ID difference) is not in the archived transcript/card. The job was updated at 20:23:39Z but remains pending, so automatic continuation is not working. The 16 pending `archive_jobs` and 164 `archive_index` rows are consistent with this backlog, not with a live worker.
+- **Verdict: PARTIAL.** Observable artifacts and searchability PASS; “current conversations continue to appear” automatically and the card stays fresh does not. This is the Phase 6 blocker for point 4.
+
+**Point 5 — PARTIAL (worker idle/non-blocking; no before/after latency baseline).**
+- `/tmp/mc_latency_live.txt`: five “Say ok and nothing else” samples `14796.1, 12846.2, 13385.7, 12899.0, 12577.5` ms — median `12899.0`, min `12577.5`, max `14796.1`, all rc 0. Five “What do you know about TestComet?” samples `25224.0, 11752.2, 12737.6, 20246.6, 11606.2` ms — median `12737.6`, min `11606.2`, max `25224.0`, all rc 0, with correct TestComet answers.
+- `/tmp/pyspy1428b.txt:268` shows thread `memory-center-extraction` idle in `worker_loop` at `extraction.py:1010`; `/tmp/pyspy1428c.txt` shows `memory-center-indexer` (1970) idle and `memory-center-extraction` (1971) idle. The worker is not blocked in the turn; extraction jobs in `/tmp/mc_state_now.txt` complete with `started_at`/`updated_at` identical and worker `extraction-worker`.
+- **Gap:** there is no pre-enable latency sample in the existing outputs. The measured post-enable medians are ~12.9 s for the trivial “ok” prompt and ~12.7 s for retrieval, but the chat/model path dominates and cannot be attributed to background extraction without a baseline. The absolute numbers are high, but “does not noticeably affect response speed” is not proven. The worker idle/deferred and non-blocking parts PASS; the before/after comparison is NOT MEASURED.
+- **Verdict: PARTIAL.** Worker behavior PASS; latency impact PARTIAL.
+
+**Point 6 — PASS (compression markers/internal instructions create no memory).**
+- `/tmp/mc_marker.txt`: generic fallback — “No request came through on my end — I’m Raspi, standing by on the Pi. What do you want to do?”
+- `/tmp/mc_marker2.txt`: generic fallback — “No request came through — I’m Raspi, standing by. Nothing to act on.”
+- `/tmp/mc_state_now.txt`: quarantine search for `MarkerTest/ZQ7MARKER` empty; ledger `extraction_results matches: 0`; `extraction_jobs matches: 0`; memory count 41 files / 26 quarantine files. No new memory note or ledger extraction row for the marker probe.
+- **Verdict: PASS.** The marker was treated as internal; no memory was created.
+
+**Phase 6 decision: OPEN, NOT FROZEN.**
+- Points 1–2 and 3 and 6 PASS; points 4 and 5 are PARTIAL. The user’s condition (“If all six points pass, close Phase 6 and freeze”) is not satisfied. Do not freeze the core memory implementation and do not start the encrypted Secret Vault yet.
+- Do not repeat points 1–3 or 6. Only points 4 and 5 need follow-up. Recommended follow-up (not executed, no restart): (a) start the live archival worker in the gateway and confirm it picks up job 456 / advances `archive_checkpoint` past 37639, then re-check 223541 transcript/card counts and `history_search` for the newest messages; (b) run a paired pre/post latency sample with the same prompt/model/params and a worker idle/deferred observation, then re-evaluate point 5. Until both pass, Phase 6 stays open.
+- Constraints honored: no service restart, no new test memories, no deletion/rewrite of contaminated notes, no config change, no commit, no Secret Vault or dashboard repair. The five contaminated notes remain quarantined; the re-enable patch/rollback remain in place.
+
+**Dashboard defect record (mandatory note for the later stage):**
+- The `/memory-center` dashboard works on Overview, Memories, Activity, Health, and Projects.
+- The Search and History tabs unmount the app on click: empty root, no console error.
+- The likely cause is `SDK.components.Button` usage in those two tabs; the other tabs do not use it. This is suspected, not confirmed.
+- Not fixed. Dashboard repairs/enhancements come after Phase 6 closure. Record here so the defect and suspected `SDK.components.Button` issue are not lost.
+
+#### 16.14 — Persistent archive worker fix (2026-12-15, commit `a200bd5`)
+
+**Status: fix implemented, isolated-tested, and committed. Point 4 is still PARTIAL / blocked on the operator restart: the live gateway has not been restarted since `a200bd5`, so its old in-process worker logic is still running. Do not mark point 4 PASS until the restart and live checks below are done. Phase 6 remains OPEN and NOT frozen.**
+
+**What changed (all in `plugins/memory_center`, commit `a200bd5`):**
+- `memory_center/archival.py`: added `threading` and a module-level `_WORKER`, `_WORKER_STOP`, `_WORKER_LOCK`; new `archive_worker_loop(cfg, stop=None)` and `start_archive_worker(cfg)` / `stop_archive_worker(timeout=5.0)` / `archive_worker_stats(cfg=None)`. The loop calls the existing bounded `run_archive_worker(cfg, max_seconds=..., limit=...)` on each pass, then `stop.wait(poll)`; it sleeps when no jobs are pending and does not spin. `_archive_tick` in `memory_center/hooks.py` no longer starts a one-shot thread: it calls `start_archive_worker(cfg)` under the persistent worker's own lock, so repeated ticks cannot create duplicate threads. `__init__.py::register` starts the worker when `session_archive.enabled`; `__init__.py::shutdown` calls `stop_archive_worker()` and the existing extraction `stop_worker()`.
+- `ArchiveWorker._resource_ok()` now uses the existing `cfg.performance` limits (`max_loadavg` default 1.5, `max_memory_pct` default 75, `pause_on_high_load`) plus `current_usage()` from `memory_center.performance`; the old hard-coded `load1 > 4.0` gate is replaced by those existing limits. It still checks vault free space (`<5%` blocks). No new service, database, LLM dependency, queue or worker-count limit was added.
+- The worker is a single daemon thread named `hermes-archive-worker`. It uses the existing incremental `scan_state_archives`, claim/lease/retry/checkpoint logic, so restart recovery and checkpointing are preserved; `stop_archive_worker` sets the stop event and joins with a timeout. If a pass is still running after the timeout, the thread remains the single owner and exits when the pass finishes; a new start cannot duplicate it while alive.
+- `tests/test_archival_worker.py`: added `PersistentArchiveWorkerTest` with five isolated tests (temp vault/ledger/state DB; no production store): single worker after double start, idle sleep then new session processed, resource-gate deferral then recovery after the gate clears, clean stop plus restart recovery, and `_resource_ok` using `max_loadavg`/`max_memory_pct`.
+
+**Validation (isolated, not live):**
+- `python3 -m py_compile` on all changed modules and the test file: OK.
+- Archival tests: `9 tests` OK, 12.4 s (`PersistentArchiveWorkerTest` 5, plus existing `ArchiveWorkerLedgerTest` and `ArchiveWorkerDrainTest`). One pre-existing `ResourceWarning` about an unclosed sqlite connection in the old ledger test is test noise, not a failure.
+- Full plugin suite: `102 tests` OK, 34.7 s. System `python3` has no `pytest`, so `unittest discover` was used; the test file is `unittest`-based.
+- The new tests exercise the real worker loop and the real ledger/state/vault code against temporary paths. They do not run against the production ledger and do not alter it. The only ledger backup from earlier diagnostics remains `/tmp/ledger.backup.before-archive-worker.<epoch>`; no production mutation was made by the fix.
+- No config change, no new dependency, no new service. The worker uses the existing ledger, state DB, vault, scan and checkpoint code.
+
+**Point 4 live follow-up (required after the operator restart; not yet done):**
+1. After restart, confirm a single `hermes-archive-worker` thread exists (e.g. `ps -T`/py-spy/thread dump), that it is idle between work, and that `start_archive_worker` did not create duplicates across ticks.
+2. Confirm the backlog advances: 223541 `archive_index`/checkpoint moves past 946/37639 toward the latest 1044/37723, job 456 or the newest job reaches `done`, and the transcript/card gains the tail messages. Then re-run `/search` or `history_search` for a recent TestComet message and check the `archived` flag/card freshness.
+3. If the worker starts, drains the backlog, and the card/checkpoint stay fresh with no duplicate threads, point 4 becomes PASS. If it fails to start, duplicate, or leaves the tail behind, point 4 is FAIL and Phase 6 stays open.
+
+**Point 5 measurement plan (after the restart; not yet run):**
+- Measure comparable response times with background processing active vs idle: same model/params/prompt, at least 5 samples per condition, median/p50/p95 and min/max. Use the trivial “Say ok and nothing else” and the TestComet retrieval prompt as before, but record both conditions and the worker state at sample time.
+- Separately measure plugin overhead: hook/worker wall time, queue wait, extraction/archive job duration, and any CPU delta during idle vs active; keep it separate from provider latency.
+- Separately measure provider latency: model request/TTFT/full response time with background processing idle, then with it active. Do not attribute the ~13 s model response to the memory plugin without evidence. The current `/tmp/mc_latency_live.txt` is post-enable only (trivial median 12,899 ms; retrieval median 12,737.6 ms), with no before-enable baseline.
+- Verdict rule: point 5 passes only if active-vs-idle response is comparable (no material regression) and the separately measured plugin overhead is bounded/negligible relative to provider latency. If background processing adds a measurable regression, point 5 is PARTIAL/FAIL; do not close Phase 6.
+
+**Restart command for approval (external, run by the operator, not by this session):**
+```bash
+systemctl --user restart hermes-gateway.service
+systemctl --user show hermes-gateway.service \
+  -p ActiveState -p SubState -p MainPID -p NRestarts -p ExecMainStartTimestamp
+journalctl --user -u hermes-gateway.service -n 120 --no-pager
+```
+Expected: `ActiveState=active`, `SubState=running`, a new `ExecMainStartTimestamp`/MainPID, and a new `hermes-archive-worker` thread plus the extraction worker. Do not restart again for this fix; validate only points 4 and 5 after it.
+
+**Phase 6: remains OPEN and NOT frozen.** The fix is committed; live verification of points 4 and 5 is the remaining gate. If both pass, close Phase 6 and freeze the core memory implementation, then proceed to the encrypted Secret Vault and dashboard repairs/enhancements with no additional core memory features.
