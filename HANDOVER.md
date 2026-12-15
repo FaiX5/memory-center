@@ -1543,9 +1543,12 @@ Final production activation (prepared; config applied 2026-12-15; operator resta
 sudo cp /home/admin/.hermes/config.yaml /home/admin/.hermes/config.yaml.bak.$(date +%Y%m%d%H%M%S)
 
 # 2. Add the frozen vault block under plugins.entries.memory_center.settings.
-#    Leave allow_assistant_run: false if the operator approves vault-only use;
-#    set it true only if the operator approves assistant credential use.
-#    Keep allow_private_origins: false unless the operator explicitly allows it.
+#    This is the block applied at 2026-12-15 with your approval:
+#      enabled: true
+#      allow_assistant_run: true
+#      allow_private_origins: false
+#    Leave allow_assistant_run false only for vault-only use; it is true here
+#    because assistant credential use was approved. Private origins stay false.
 
 # 3. Restart the production services so they load the frozen vault and the new dashboard API.
 systemctl --user restart hermes-gateway.service hermes-dashboard.service
@@ -1553,12 +1556,14 @@ systemctl --user restart hermes-gateway.service hermes-dashboard.service
 # 4. Verify services and the dashboard.
 systemctl --user is-active hermes-gateway.service hermes-dashboard.service
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9119/memory-center
-# Then open the Memories, Search, History, Activity, Health and Projects tabs in a browser.
+# Then open all seven tabs (Overview, Memories, Search, History, Activity, Health, Projects) in a browser.
 
 # 5. Verify the frozen CLI without changing secrets.
 $PY -m memory_center.secret_entry doctor
 $PY -m memory_center.secret_entry list
 ```
+
+At activation the vault/key/grants files did not exist, so the prepared backup is `config.yaml` only; the first `secret_entry add` creates the vault/key/grants files. The active config backup is recorded in section 25.
 
 Rollback: restore `config.yaml.bak.*`, restart the same two services, and run `secret_entry doctor` / `list` again. No new credential features, no core memory engine changes, and no additional architecture/services/dependencies are introduced by these steps.
 
