@@ -122,6 +122,116 @@ def _one(con: sqlite3.Connection, sql: str, params: tuple = ()) -> tuple | None:
         return None
 
 
+def _ledger_conn() -> sqlite3.Connection | None:
+    con = _ro(_ledger_path())
+    if con is not None:
+        con.row_factory = sqlite3.Row
+    return con
+
+
+def _version_summaries() -> dict[str, dict[str, Any]]:
+    """Per-memory version counts and the latest version row."""
+    con = _ledger_conn()
+    if con is None:
+        return {}
+    try:
+        counts = {
+            str(row["memory_id"]): int(row["n"])
+            for row in con.execute("SELECT memory_id, COUNT(*) AS n FROM versions GROUP BY memory_id")
+        }
+        latest: dict[str, dict[str, Any]] = {}
+        rows = con.execute(
+            """
+            SELECT v.memory_id, v.seq, v.action, v.reason, v.actor, v.created_at,
+                   v.path, v.status, v.content_hash
+            FROM versions v
+            JOIN (SELECT memory_id, MAX(seq) AS seq FROM versions GROUP BY memory_id) m
+              ON v.memory_id = m.memory_id AND v.seq = m.seq
+            """
+        )
+        for row in rows:
+            latest[str(row["memory_id"])] = dict(row)
+        out: dict[str, dict[str, Any]] = {}
+        for memory_id, count in counts.items():
+            item = dict(latest.get(memory_id) or {})
+            item["versions"] = count
+            out[memory_id] = item
+        return out
+    finally:
+        con.close()
+
+
+def _version_rows(limit: int = 200, memory_id: str | None = None) -> list[dict[str, Any]]:
+    con = _ledger_conn()
+    if con is None:
+        return []
+    try:
+        sql = (
+            "SELECT id, memory_id, seq, content_hash, bytes, action, reason, actor, "
+            "session_id, path, snapshot, status, created_at FROM versions"
+        )
+        params: list[Any] = []
+        if memory_id:
+            sql += " WHERE memory_id = ?"
+            params.append(memory_id)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        params.append(int(limit))
+        return [dict(row) for row in con.execute(sql, params)]
+    finally:
+        con.close()
+
+
+def _extraction_status() -> dict[str, Any]:
+    con = _ledger_conn()
+    if con is None:
+        return {"ok": True, "present": False, "counts": {}, "recent_jobs": [],
+                "checkpoints": 0, "results": 0}
+    try:
+        counts: dict[str, int] = {}
+        for row in con.execute("SELECT status, COUNT(*) AS n FROM extraction_jobs GROUP BY status"):
+            counts[str(row["status"])] = int(row["n"])
+        for status in ("pending", "running", "done", "failed"):
+            counts.setdefault(status, 0)
+        recent = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id, message_id, session_id, status, attempts, updated_at, last_error, source "
+                "FROM extraction_jobs ORDER BY id DESC LIMIT 20"
+            )
+        ]
+        checkpoints = int(con.execute("SELECT COUNT(*) FROM extraction_checkpoints").fetchone()[0])
+        results = int(con.execute("SELECT COUNT(*) FROM extraction_results").fetchone()[0])
+        return {
+            "ok": True,
+            "present": True,
+            "counts": counts,
+            "total": sum(counts.values()),
+            "checkpoints": checkpoints,
+            "results": results,
+            "recent_jobs": recent,
+        }
+    finally:
+        con.close()
+
+
+def _quarantined(limit: int = 200) -> dict[str, Any]:
+    con = _ledger_conn()
+    if con is None:
+        return {"ok": True, "present": False, "count": 0, "items": []}
+    try:
+        rows = [
+            dict(row)
+            for row in con.execute(
+                "SELECT id, path, reason, bytes, sha256, created_at FROM quarantine "
+                "ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            )
+        ]
+        return {"ok": True, "present": True, "count": len(rows), "items": rows}
+    finally:
+        con.close()
+
+
 def _memory_notes(limit: int) -> list[dict[str, Any]]:
     cfg = _cfg()
     root = Path(cfg.memory_root())
@@ -239,7 +349,43 @@ def overview() -> dict[str, Any]:
 
 @router.get("/memories")
 def memories(limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
-    return {"ok": True, "notes": _memory_notes(limit)}
+    versions = _version_summaries()
+    notes = []
+    for note in _memory_notes(limit):
+        version = versions.get(note["id"], {})
+        note["versions"] = int(version.get("versions") or 0)
+        note["latest_seq"] = int(version.get("seq") or 0)
+        note["latest_action"] = version.get("action") or ""
+        note["latest_reason"] = version.get("reason") or ""
+        note["latest_actor"] = version.get("actor") or ""
+        note["latest_at"] = version.get("created_at")
+        note["merged"] = bool(note["versions"] > 1 and note["latest_action"] == "update")
+        notes.append(note)
+    return {"ok": True, "notes": notes}
+
+
+@router.get("/versions")
+def versions(
+    memory_id: str | None = Query(None, max_length=200),
+    limit: int = Query(200, ge=1, le=1000),
+) -> dict[str, Any]:
+    rows = _version_rows(limit, memory_id)
+    return {
+        "ok": True,
+        "present": _ledger_path().exists(),
+        "count": len(rows),
+        "versions": rows,
+    }
+
+
+@router.get("/extraction-status")
+def extraction_status() -> dict[str, Any]:
+    return _extraction_status()
+
+
+@router.get("/quarantined")
+def quarantined(limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
+    return _quarantined(limit)
 
 
 @router.get("/search")
@@ -293,7 +439,7 @@ def history(limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
     try:
         rows = con.execute(
             """
-            SELECT id, source, title, started_at, message_count, archived
+            SELECT id, source, title, started_at, last_activity_at, message_count, archived
             FROM sessions ORDER BY last_activity_at DESC LIMIT ?
             """,
             (limit,),
@@ -310,8 +456,9 @@ def history(limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
                 "source": r[1],
                 "title": r[2],
                 "started_at": r[3],
-                "message_count": r[4],
-                "archived": bool(r[5]),
+                "last_activity_at": r[4],
+                "message_count": r[5],
+                "archived": bool(r[6]),
             }
             for r in rows
         ],

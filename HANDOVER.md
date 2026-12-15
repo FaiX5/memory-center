@@ -1490,3 +1490,74 @@ Expected: `ActiveState=active`, `SubState=running`, a new `ExecMainStartTimestam
 - `helpers.make_config()` now always emits `write.index_after_write` (default false, override true); the disabled-vault config uses `index_after_write: true`, but the local embedding dependency prevents the indexer from completing in this environment. This is an environment limitation, not a vault regression.
 - Combined rerun after the helper/test patches: `test_crud.py` 25/25, `test_use.py` exit 0, `test_leak.py` exit 0 (`10` captured records, `7` store paths, `0` hits), `test_cli_leak.py` exit 0 (`29/29/50` bytes), `test_memory_regression.py` exit 0 (10/10); `py_compile` -> `COMPILE_OK`; `git diff --check` -> `DIFF_CHECK_OK`.
 - **Verdict: point 2 PASS.** Ordinary memory saving and retrieval are unaffected with the Secret Vault disabled. The one unverified sub-path is real embedding-based reindexing in this container; no production restart or enablement was performed.
+
+### 20 — Point 5a: dashboard JavaScript syntax fixed and `node --check` passes (2026-12-15)
+
+- The invalid closing parenthesis in the `History` component (leftover around the “No recent sessions found.” conditional) was removed and the `h("div", …)` call was properly closed.
+- `node --check dashboard/dist/index.js` now exits 0. No browser testing was done before this check, per the operator’s instruction.
+- This is the syntax-fix checkpoint only. Search/History UI behavior, ledger endpoints, commit, and activation instructions remain pending.
+
+### 21 — Point 5b/6: dashboard ledger endpoints, Memories enrichment, and History recent sessions (2026-12-15)
+
+- `/memories` now enriches every note with ledger version attributes: `versions`, `latest_seq`, `latest_action`, `latest_reason`, `latest_actor`, `latest_at`, and a `merged` boolean. A memory is marked merged when it has more than one version and the latest action is `update` (the `_write_merged()` path). The existing Memories tab renders those attributes and a full Version history list with snapshots.
+- New read-only dashboard endpoints: `/versions?memory_id=&limit=` (version rows, including snapshots), `/extraction-status` (pending/running/done/failed counts, recent jobs, checkpoints, results), and `/quarantined?limit=` (quarantine path/reason/bytes/sha/created_at).
+- `/history` now returns `last_activity_at` alongside `started_at`, `message_count`, and `archived`. The History tab uses `/history?limit=50` for its recent-sessions table instead of an arbitrary `/history/search?q=the` query; submitted searches still use `/history/search`.
+- Syntax re-check after the UI/ledger edits: `node --check dashboard/dist/index.js` exits 0; `python3 -m py_compile dashboard/plugin_api.py` exits 0; `git diff --check` exits 0.
+- Isolated API harness with the real ledger/state (read-only): `/memories` returned 45 notes, 5 with `merged=true`; `/versions` returned 47 version rows; `/extraction-status` returned `done=106, failed=10, pending=0, running=0, checkpoints=66, results=55`; `/quarantined` returned 31 items; `/history` returned 50 sessions including `last_activity_at`.
+- Browser verification of all tabs, including Search and History, is still pending. Commit and activation instructions are not yet done.
+
+### 22 — Point 7/8: browser verification, commit, and activation gate (2026-12-15)
+
+- Real-browser verification (Playwright) against the validated build: Search and History both work, plus Overview, Memories, Activity, Health and Projects.
+- Search: query "Blue Falcon" returned 5 results with provenance `hybrid_lexical`, 264 ms, corpus 45 vault / 14 native / 25 projects / 1179 RAG rows, 5 exclusions.
+- History: `/history?limit=50` returns 50 recent sessions with `last_activity_at`; the tab's recent-sessions table uses that endpoint, not an arbitrary search. Submitted "Blue Falcon" returned 20 messages / 20 transcripts via `/history/search?q=Blue%20Falcon&limit=20&include_transcripts=true`. No hardcoded `q=the`.
+- Activity: 100 events; retrieve and update OK. Health: load 3.15, memory 54%, disk 9 GB / 70.9% used, checks OK. Projects: 6 projects. Overview: 45 notes, 494 ledger events, 215 sessions, 1179 chunks, plugin enabled, health OK.
+- API route sweep (real ledger/state, read-only): `/overview`, `/memories?limit=2`, `/versions?limit=3`, `/extraction-status`, `/quarantined?limit=2`, `/history?limit=3`, `/search?q=Blue%20Falcon&limit=5`, `/history/search?q=Blue%20Falcon&limit=2`, `/health`, `/projects` all HTTP 200. `/memories` 45 notes / 5 merged; `/versions` 47 rows; `/extraction-status` done=106, failed=10, pending=0, running=0, checkpoints=66, results=55; `/quarantined` 31 items; `/history` 50 sessions with `last_activity_at`; `/search` 5 results; `/history/search` 2 messages / 2 transcripts; `/health` OK; `/projects` 6 projects.
+- Static checks: `node --check dashboard/dist/index.js` exits 0; `python3 -m py_compile dashboard/plugin_api.py` exits 0; `git diff --check` exits 0.
+- Production origin 9119 was not restarted (operator instruction). It still serves the pre-activation API build; the validated build is the repo build and will be loaded by the final activation restart. Production API `/history` without a session returns HTTP 401, as expected for the auth-gated production origin.
+- Verdict: dashboard verification PASS. Commit is the next action; Secret Vault remains frozen at 4bdb858 and was not retested.
+
+### 23 — Secret Vault usage and final production activation commands (prepared, not executed)
+
+Secret Vault CLI (frozen at 4bdb858; run with the venv Python that has `cryptography`):
+
+```
+cd /home/admin/.hermes/plugins/memory_center
+PY=/home/admin/.hermes/installs/b346adcddd9da5cc/environments/0b2bb28674e749d58504a6a1e342ab73/venv/bin/python
+$PY -m memory_center.secret_entry doctor
+$PY -m memory_center.secret_entry add --label "Example API" --username bot
+$PY -m memory_center.secret_entry list
+$PY -m memory_center.secret_entry update sec_0011223344556677
+$PY -m memory_center.secret_entry remove sec_0011223344556677
+$PY -m memory_center.secret_entry grant --handle sec_0011223344556677 --method GET --origin https://api.example.com --header Authorization --prefix "Bearer " --ttl 900 --max-uses 5 --path-prefix "/v1/"
+$PY -m memory_center.secret_entry revoke-grant <grant_id>
+$PY -m memory_center.secret_entry revoke sec_0011223344556677
+```
+
+The `add`, `update` and `grant` prompts read the value with `getpass`; the CLI never takes a secret on argv and never prints one. `list` returns metadata only. The assistant tools are `secret_list` (metadata, no values) and `secret_use` (`grant_id`, `url`, optional `body`/`content_type`); the grant binds method, origin, path prefix, header and prefix server-side, and the response is truncated/redacted.
+
+Final production activation (prepared only; not executed — stop at the approval gate):
+
+```
+# 1. Back up config and the vault/key/grants files (paths from `secret_entry doctor`).
+sudo cp /home/admin/.hermes/config.yaml /home/admin/.hermes/config.yaml.bak.$(date +%Y%m%d%H%M%S)
+
+# 2. Add the frozen vault block under plugins.entries.memory_center.settings.
+#    Leave allow_assistant_run: false if the operator approves vault-only use;
+#    set it true only if the operator approves assistant credential use.
+#    Keep allow_private_origins: false unless the operator explicitly allows it.
+
+# 3. Restart the production services so they load the frozen vault and the new dashboard API.
+systemctl --user restart hermes-gateway.service hermes-dashboard.service
+
+# 4. Verify services and the dashboard.
+systemctl --user is-active hermes-gateway.service hermes-dashboard.service
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9119/memory-center
+# Then open the Memories, Search, History, Activity, Health and Projects tabs in a browser.
+
+# 5. Verify the frozen CLI without changing secrets.
+$PY -m memory_center.secret_entry doctor
+$PY -m memory_center.secret_entry list
+```
+
+Rollback: restore `config.yaml.bak.*`, restart the same two services, and run `secret_entry doctor` / `list` again. No new credential features, no core memory engine changes, and no additional architecture/services/dependencies are introduced by these steps.

@@ -47,6 +47,7 @@
       ));
   }
   function BadgeText({ text }) { return h(Badge, null, text); }
+  function when(ts) { return ts ? new Date(Number(ts) * 1000).toLocaleString() : "—"; }
 
   function Overview() {
     const { data, error, loading } = useJson(API + "/overview");
@@ -87,31 +88,148 @@
   }
 
   function Memories() {
-    const { data, error, loading } = useJson(API + "/memories?limit=200");
-    if (loading) return h(Loading);
-    if (error) return h(Failure, { error });
-    const notes = (data.notes || []);
-    if (!notes.length) return h(Notice, null, "No memory notes found in the vault memory directory.");
-    return h(Card, { className: "mc-card" },
-      h(CardHeader, null, h(CardTitle, null, "Memory notes (" + notes.length + ")")),
-      h(CardContent, null,
-        h("div", { className: "mc-list" },
-          notes.map(function (note) {
-            return h("div", { className: "mc-row", key: note.id },
-              h("div", null,
-                h("div", null, note.title || note.id),
-                h("div", { className: "mc-muted" }, note.path)
-              ),
-              h("div", { className: "mc-badges" },
-                h(BadgeText, { text: note.type }),
-                h(BadgeText, { text: note.status }),
-                h(BadgeText, { text: note.trust })
-              ),
-              h("code", { className: "mc-mono" }, note.content_hash)
-            );
-          })
+    const notesQuery = useJson(API + "/memories?limit=200");
+    const versionsQuery = useJson(API + "/versions?limit=200");
+    const extractionQuery = useJson(API + "/extraction-status");
+    const quarantineQuery = useJson(API + "/quarantined?limit=200");
+
+    if (notesQuery.loading) return h(Loading);
+    if (notesQuery.error) return h(Failure, { error: notesQuery.error });
+
+    const notes = (notesQuery.data && notesQuery.data.notes) || [];
+    const versionRows = (versionsQuery.data && versionsQuery.data.versions) || [];
+    const extraction = extractionQuery.data || {};
+    const quarantined = (quarantineQuery.data && quarantineQuery.data.items) || [];
+    const loadingSecondary = versionsQuery.loading || extractionQuery.loading || quarantineQuery.loading;
+
+    return h("div", null,
+      h(Card, { className: "mc-card" },
+        h(CardHeader, null, h(CardTitle, null, "Memory notes (" + notes.length + ")")),
+        h(CardContent, null,
+          notes.length
+            ? h("div", { className: "mc-list" },
+                notes.map(function (note) {
+                  return h("div", { className: "mc-row", key: note.id },
+                    h("div", null,
+                      h("div", null, note.title || note.id),
+                      h("div", { className: "mc-muted" }, note.path),
+                      h("div", { className: "mc-muted" },
+                        "v" + (note.latest_seq || "?") + " · " +
+                        (note.latest_action || "no ledger version") +
+                        (note.latest_reason ? " · " + note.latest_reason : "")
+                      )
+                    ),
+                    h("div", { className: "mc-badges" },
+                      h(BadgeText, { text: note.type }),
+                      h(BadgeText, { text: note.status }),
+                      h(BadgeText, { text: note.trust }),
+                      h(BadgeText, { text: note.versions > 1 ? "V" + note.versions + " · merged" : "V" + (note.latest_seq || 1) })
+                    ),
+                    h("code", { className: "mc-mono" }, note.content_hash)
+                  );
+                })
+              )
+            : h("p", { className: "mc-muted" }, "No memory notes found in the vault memory directory.")
         )
-      )
+      ),
+      h(Card, { className: "mc-card" },
+        h(CardHeader, null, h(CardTitle, null, "Version history (" + versionRows.length + ")")),
+        h(CardContent, null,
+          versionsQuery.loading
+            ? h(Notice, null, "Loading version history…")
+            : versionsQuery.error
+              ? h(Failure, { error: versionsQuery.error })
+              : versionRows.length
+                ? h("ul", { className: "mc-list" },
+                    versionRows.slice(0, 200).map(function (v) {
+                      return h("li", { key: v.id },
+                        h("div", null,
+                          "V" + v.seq + " · " + (v.action || "") +
+                          (v.reason ? " · " + v.reason : "") +
+                          " · " + when(v.created_at)
+                        ),
+                        h("div", { className: "mc-mono" },
+                          v.memory_id + " · " + (v.path || "") + " · " + (v.bytes || 0) + " bytes"
+                        ),
+                        v.status ? h("div", { className: "mc-muted" }, "status: " + v.status) : null,
+                        v.snapshot
+                          ? h("details", { className: "mc-provenance" },
+                              h("summary", null, "Snapshot"),
+                              h("pre", { className: "mc-mono" },
+                                String(v.snapshot).slice(0, 2000) +
+                                (String(v.snapshot).length > 2000 ? "…" : "")
+                              )
+                            )
+                          : null
+                      );
+                    })
+                  )
+                : h(Notice, null, "No ledger versions yet.")
+        )
+      ),
+      h(Card, { className: "mc-card" },
+        h(CardHeader, null, h(CardTitle, null, "Extraction status")),
+        h(CardContent, null,
+          extractionQuery.loading
+            ? h(Notice, null, "Loading extraction status…")
+            : extractionQuery.error
+              ? h(Failure, { error: extractionQuery.error })
+              : !extraction.present
+                ? h(Notice, null, extraction.status || "No ledger yet.")
+                : h("div", null,
+                    h("div", { className: "mc-stats" },
+                      h(Stat, { label: "Pending", value: (extraction.counts && extraction.counts.pending) || 0 }),
+                      h(Stat, { label: "Running", value: (extraction.counts && extraction.counts.running) || 0 }),
+                      h(Stat, { label: "Done", value: (extraction.counts && extraction.counts.done) || 0 }),
+                      h(Stat, { label: "Failed", value: (extraction.counts && extraction.counts.failed) || 0 }),
+                      h(Stat, { label: "Checkpoints", value: extraction.checkpoints || 0 }),
+                      h(Stat, { label: "Results", value: extraction.results || 0 })
+                    ),
+                    (extraction.recent_jobs || []).length
+                      ? h("ul", { className: "mc-list" },
+                          extraction.recent_jobs.slice(0, 20).map(function (job) {
+                            return h("li", { key: job.id },
+                              h("span", { className: "mc-mono" }, when(job.updated_at)),
+                              " ", job.status, " · job ", job.id,
+                              " · message ", job.message_id,
+                              job.last_error
+                                ? h("div", { className: "mc-warn" }, String(job.last_error).slice(0, 300))
+                                : null
+                            );
+                          })
+                        )
+                      : h("p", { className: "mc-muted" }, "No extraction jobs recorded.")
+                  )
+        )
+      ),
+      h(Card, { className: "mc-card" },
+        h(CardHeader, null, h(CardTitle, null, "Quarantined memories (" + quarantined.length + ")")),
+        h(CardContent, null,
+          quarantineQuery.loading
+            ? h(Notice, null, "Loading quarantined memories…")
+            : quarantineQuery.error
+              ? h(Failure, { error: quarantineQuery.error })
+              : quarantined.length
+                ? h("table", { className: "mc-table" },
+                    h("thead", null, h("tr", null,
+                      h("th", null, "ID"), h("th", null, "Path"), h("th", null, "Reason"),
+                      h("th", null, "Bytes"), h("th", null, "SHA-256"), h("th", null, "Created")
+                    )),
+                    h("tbody", null, quarantined.slice(0, 200).map(function (q) {
+                      return h("tr", { key: q.id },
+                        h("td", { className: "mc-mono" }, String(q.id)),
+                        h("td", null, q.path),
+                        h("td", null, q.reason),
+                        h("td", { className: "mc-mono" }, String(q.bytes)),
+                        h("td", { className: "mc-mono" }, String(q.sha256 || "").slice(0, 16)),
+                        h("td", { className: "mc-mono" }, when(q.created_at))
+                      );
+                    }))
+                  )
+                : h(Notice, null, "No quarantined memories.")
+        )
+      ),
+      loadingSecondary ? h("p", { className: "mc-muted" }, "Loading ledger details…") : null
     );
   }
 
@@ -145,7 +263,7 @@
             }),
             h(Button, { onClick: run, disabled: loading }, "Search")
           ),
-          h("label", { className: "mc-muted", style: "display:flex;gap:.75rem;align-items:center;margin-top:.5rem" },
+          h("label", { className: "mc-muted", style: { display: "flex", gap: ".75rem", alignItems: "center", marginTop: ".5rem" } },
             h("span", null,
               h("input", { type: "checkbox", checked: archives, onChange: function (e) { setArchives(e.target.checked); } }),
               " Include archived transcripts"
@@ -245,13 +363,14 @@
     const [q, setQ] = useState("");
     const [submitted, setSubmitted] = useState("");
     const [transcripts, setTranscripts] = useState(true);
-    const base = useJson(API + "/history?limit=50");
+    const recent = useJson(API + "/history?limit=50");
     const url = submitted
       ? API + "/history/search?q=" + encodeURIComponent(submitted) + "&limit=20&include_transcripts=" + (transcripts ? "true" : "false")
       : null;
     const search = useJson(url);
     const run = function () { if (q.trim()) setSubmitted(q.trim()); };
     const result = search.data && search.data.result ? search.data.result : null;
+    const sessions = (recent.data && recent.data.sessions) || [];
     return h("div", null,
       h(Card, { className: "mc-card" },
         h(CardHeader, null, h(CardTitle, null, "Conversation search")),
@@ -266,15 +385,40 @@
             }),
             h(Button, { onClick: run, disabled: search.loading }, "Search")
           ),
-          h("label", { className: "mc-muted", style: "display:flex;gap:.4rem;align-items:center;margin-top:.5rem" },
+          h("label", { className: "mc-muted", style: { display: "flex", gap: ".4rem", alignItems: "center", marginTop: ".5rem" } },
             h("input", { type: "checkbox", checked: transcripts, onChange: function (e) { setTranscripts(e.target.checked); } }),
             " Include transcript files"
           ),
           h("p", { className: "mc-muted" },
-            "Read-only lexical search. SQLite is the full conversation archive; transcripts are the historical layer."
+            "Read-only lexical search. SQLite is the full conversation archive; transcripts are the historical layer. Recent sessions come from /history."
           )
         )
       ),
+      recent.loading ? h(Loading) : null,
+      recent.error ? h(Failure, { error: recent.error }) : null,
+      sessions.length
+        ? h(Card, { className: "mc-card" },
+            h(CardHeader, null, h(CardTitle, null, "Recent sessions (" + sessions.length + ")")),
+            h(CardContent, null,
+              h("table", { className: "mc-table" },
+                h("thead", null, h("tr", null,
+                  h("th", null, "Session"), h("th", null, "Source"), h("th", null, "Title"),
+                  h("th", null, "Messages"), h("th", null, "Last activity"), h("th", null, "State")
+                )),
+                h("tbody", null, sessions.slice(0, 50).map(function (s) {
+                  return h("tr", { key: s.id },
+                    h("td", { className: "mc-mono" }, s.id),
+                    h("td", null, s.source),
+                    h("td", null, s.title || ""),
+                    h("td", null, String(s.message_count || 0)),
+                    h("td", { className: "mc-mono" }, when(s.last_activity_at || s.started_at)),
+                    h("td", null, s.archived ? "archived" : "active")
+                  );
+                }))
+              )
+            )
+          )
+        : recent.data ? h(Notice, null, "No recent sessions found.") : null,
       search.loading ? h(Loading) : null,
       search.error ? h(Failure, { error: search.error }) : null,
       result
@@ -316,32 +460,6 @@
           )
         : submitted
         ? h(Card, { className: "mc-card" }, h(CardContent, null, h("p", { className: "mc-muted" }, "No matches.")))
-        : null,
-      base.loading ? h(Loading) : null,
-      base.error ? h(Failure, { error: base.error }) : null,
-      base.data && (base.data.sessions || []).length
-        ? h(Card, { className: "mc-card" },
-            h(CardHeader, null, h(CardTitle, null, "Recent sessions (" + base.data.sessions.length + ")")),
-            h(CardContent, null,
-              h("table", { className: "mc-table" },
-                h("thead", null, h("tr", null,
-                  h("th", null, "Session"), h("th", null, "Source"), h("th", null, "Title"),
-                  h("th", null, "Messages"), h("th", null, "Archived")
-                )),
-                h("tbody", null, base.data.sessions.map(function (s) {
-                  return h("tr", { key: s.id },
-                    h("td", null, s.id),
-                    h("td", null, s.source),
-                    h("td", null, s.title || ""),
-                    h("td", null, s.message_count),
-                    h("td", null, s.archived ? "yes" : "no")
-                  );
-                }))
-              )
-            )
-          )
-        : base.data
-        ? h(Notice, null, "No sessions found.")
         : null
     );
   }
