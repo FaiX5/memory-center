@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -717,9 +718,28 @@ class ArchiveWorker:
         reasons: list[str] = []
         if free_pct and free_pct < 5.0:
             reasons.append(f"vault_disk_free={free_pct:.1f}%")
-        if load1 > 4.0:
-            reasons.append(f"load1={load1:.2f}")
-        return {"ok": not reasons, "reasons": reasons, "load1": load1, "vault_free_pct": round(free_pct, 2)}
+        perf = self.cfg.performance or {}
+        max_load = float(perf.get("max_loadavg", 1.5))
+        max_mem = float(perf.get("max_memory_pct", 75))
+        try:
+            from .performance import current_usage
+
+            usage = current_usage()
+            load1 = float(usage.get("load1", load1))
+            mem_used = float(usage.get("memory_used_pct", 0.0))
+        except Exception:  # noqa: BLE001 - /proc is best-effort
+            mem_used = 0.0
+        if float(perf.get("pause_on_high_load", True)) and load1 >= max_load:
+            reasons.append(f"load1={load1:.2f} >= max_loadavg={max_load:.2f}")
+        if mem_used > max_mem:
+            reasons.append(f"memory_used={mem_used:.1f}% > max_memory_pct={max_mem:.1f}%")
+        return {
+            "ok": not reasons,
+            "reasons": reasons,
+            "load1": load1,
+            "memory_used_pct": round(mem_used, 2),
+            "vault_free_pct": round(free_pct, 2),
+        }
 
     def run_once(self, *, max_seconds: float = 20.0, limit: int = 1) -> dict[str, Any]:
         """Process at most ``limit`` queued sessions before a deadline."""
@@ -819,6 +839,124 @@ class ArchiveWorker:
             "archive": result,
             "seconds": round(float(self.clock()) - started, 3),
         }
+
+
+_WORKER: threading.Thread | None = None
+_WORKER_STOP: threading.Event | None = None
+_WORKER_LOCK = threading.Lock()
+
+
+def archive_worker_loop(cfg: Config, stop: threading.Event | None = None) -> None:
+    """Drain archive jobs forever until the gateway stops the worker.
+
+    The loop sleeps between polls, so an idle gateway costs one poll interval
+    rather than a spinning thread.  Each pass uses the existing bounded
+    scan/claim/lease machinery; no new queue, service or model dependency is
+    introduced.
+    """
+    stop = stop or _WORKER_STOP
+    worker_cfg = cfg.session_archive.get("worker", {}) or {}
+    poll = max(0.5, float(worker_cfg.get("poll_seconds", 5.0)))
+    max_seconds = float(worker_cfg.get("max_seconds", 20.0))
+    limit = int(worker_cfg.get("max_sessions_per_run", 2))
+    while not stop.is_set():
+        try:
+            run_archive_worker(
+                cfg,
+                max_seconds=max_seconds,
+                limit=limit,
+            )
+        except Exception:  # noqa: BLE001 - never let the persistent worker die
+            log.exception("archive worker iteration failed")
+        stop.wait(poll)
+
+
+def start_archive_worker(cfg: Config) -> bool:
+    """Start one persistent archive worker for this gateway process.
+
+    Returns True when a worker is running (including an already-running one),
+    and False when archival workers are disabled.  The lock prevents duplicate
+    threads from repeated post_llm_call ticks or concurrent registration.
+    """
+    global _WORKER, _WORKER_STOP
+    worker_cfg = cfg.session_archive.get("worker", {}) or {}
+    if not bool(worker_cfg.get("enabled", False)):
+        return False
+    with _WORKER_LOCK:
+        if _WORKER is not None and _WORKER.is_alive():
+            return True
+        _WORKER_STOP = threading.Event()
+        _WORKER = threading.Thread(
+            target=archive_worker_loop,
+            args=(cfg, _WORKER_STOP),
+            name="hermes-archive-worker",
+            daemon=True,
+        )
+        _WORKER.start()
+        return True
+
+
+def stop_archive_worker(timeout: float = 5.0) -> None:
+    """Signal the persistent worker and wait for a clean exit.
+
+    If a pass is still running after ``timeout`` (a slow archive), the thread
+    remains the single owner so a restart cannot create a duplicate; it exits
+    as soon as the current pass finishes and observes the stop event.
+    """
+    global _WORKER, _WORKER_STOP
+    with _WORKER_LOCK:
+        stop = _WORKER_STOP
+        thread = _WORKER
+        _WORKER_STOP = None
+    if stop is not None:
+        stop.set()
+    if thread is not None:
+        thread.join(timeout=timeout)
+    with _WORKER_LOCK:
+        if _WORKER is thread and (thread is None or not thread.is_alive()):
+            _WORKER = None
+            _WORKER_STOP = None
+
+
+def archive_worker_stats(cfg: Config | None = None) -> dict[str, Any]:
+    """Return worker liveness and queue counts for diagnostics/tests."""
+    cfg = cfg or load_config()
+    worker_cfg = cfg.session_archive.get("worker", {}) or {}
+    with _WORKER_LOCK:
+        thread = _WORKER
+        running = thread is not None and thread.is_alive()
+        name = thread.name if running else None
+    try:
+        with Ledger(cfg.ledger_path) as ledger:
+            conn = ledger.connect()
+            counts = {
+                str(row[0]): int(row[1])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) FROM archive_jobs GROUP BY status"
+                ).fetchall()
+            }
+            pending = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM archive_jobs WHERE status='pending'"
+                ).fetchone()[0]
+                or 0
+            )
+    except Exception as exc:  # noqa: BLE001 - diagnostics must not raise
+        return {
+            "ok": False,
+            "error": str(exc),
+            "enabled": bool(worker_cfg.get("enabled", False)),
+            "running": running,
+            "thread": name,
+        }
+    return {
+        "ok": True,
+        "enabled": bool(worker_cfg.get("enabled", False)),
+        "running": running,
+        "thread": name,
+        "counts": counts,
+        "pending": pending,
+    }
 
 
 def run_archive_worker(

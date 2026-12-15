@@ -418,39 +418,23 @@ def post_tool_call(**kwargs: Any) -> None:
     return None
 
 
-_archive_thread: threading.Thread | None = None
-_archive_lock = threading.Lock()
-
-
 def _archive_tick(cfg: Config) -> None:
-    """Keep archive jobs current and start one bounded background drain.
+    """Ensure the persistent archive worker is running, then return at once.
 
-    The scan reads only session/message metadata from read-only state.db.  The
-    worker itself is bounded and leases its work, so a slow archive cannot
-    stall the active turn; the hook returns immediately.
+    The worker loop scans the read-only state DB and drains its own bounded
+    leases between polls.  Keeping this tick to a single idempotent start
+    avoids one-shot threads per turn and lets archives progress while the
+    user is idle.  A slow archive cannot stall the active turn.
     """
     if not (cfg.session_archive or {}).get("enabled", False):
         return
     try:
-        from .archival import run_archive_worker, scan_state_archives
+        from .archival import start_archive_worker
 
-        scan_state_archives(cfg)
         worker_cfg = cfg.session_archive.get("worker", {}) or {}
         if not bool(worker_cfg.get("enabled", False)):
             return
-        with _archive_lock:
-            if _archive_thread is not None and _archive_thread.is_alive():
-                return
-            _archive_thread = threading.Thread(
-                target=lambda: run_archive_worker(
-                    cfg,
-                    max_seconds=float(worker_cfg.get("max_seconds", 20.0)),
-                    limit=int(worker_cfg.get("max_sessions_per_run", 2)),
-                ),
-                name="hermes-archive-worker",
-                daemon=True,
-            )
-            _archive_thread.start()
+        start_archive_worker(cfg)
     except Exception as exc:  # noqa: BLE001 - archival must never break the turn
         log.debug("archive tick skipped: %s", exc)
 

@@ -254,6 +254,14 @@ def register(ctx: Any) -> dict:
         except Exception as exc:  # noqa: BLE001 - extraction must not block registration
             log.warning("extraction worker not started: %s", exc)
 
+    if _config.enabled and (_config.session_archive or {}).get("enabled", False):
+        try:
+            from .memory_center.archival import start_archive_worker
+
+            start_archive_worker(_config)
+        except Exception as exc:  # noqa: BLE001 - archival must not block registration
+            log.warning("archive worker not started: %s", exc)
+
     if _config.enabled:
         try:
             ctx.register_system_prompt_section(
@@ -272,3 +280,21 @@ def register(ctx: Any) -> dict:
         "hooks": ["pre_llm_call", "post_tool_call", "post_llm_call"],
         "scope": "memory notes + version snapshots only; disabled by default",
     }
+
+
+def shutdown(ctx: Any | None = None) -> None:
+    """Stop persistent workers so a gateway restart has no orphan threads."""
+    global _config
+    try:
+        from .memory_center.archival import stop_archive_worker
+
+        stop_archive_worker()
+    except Exception as exc:  # noqa: BLE001 - shutdown must not raise
+        log.debug("archive worker shutdown skipped: %s", exc)
+    try:
+        from .memory_center.extraction import stop_worker
+
+        stop_worker()
+    except Exception as exc:  # noqa: BLE001 - shutdown must not raise
+        log.debug("extraction worker shutdown skipped: %s", exc)
+    _config = None

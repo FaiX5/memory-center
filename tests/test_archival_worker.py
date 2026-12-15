@@ -12,11 +12,20 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from memory_center.archival import run_archive_worker, scan_state_archives
+from memory_center.archival import (
+    ArchiveWorker,
+    archive_worker_stats,
+    run_archive_worker,
+    scan_state_archives,
+    start_archive_worker,
+    stop_archive_worker,
+)
 from memory_center.config import Config
 from memory_center.ledger import Ledger
 
@@ -103,6 +112,191 @@ class ArchiveWorkerLedgerTest(unittest.TestCase):
         self.assertTrue(transcript.exists(), f"missing transcript: {transcript}")
         card = transcript.parent / "_index" / "s1.md"
         self.assertTrue(card.exists(), f"missing index card: {card}")
+
+
+class PersistentArchiveWorkerTest(unittest.TestCase):
+    """The production worker must be one persistent loop, not one-shot threads."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="mc-archive-worker-loop-"))
+        self.cfg = Config.from_mapping(
+            {
+                "enabled": True,
+                "vault_root": str(self.root / "vault"),
+                "memory_dir": "memory",
+                "ledger_path": str(self.root / "ledger.sqlite3"),
+                "versions_dir": "_memory_center/versions",
+                "local_rag_db": str(self.root / "rag.db"),
+                "projects_db": str(self.root / "projects.sqlite3"),
+                "state_db": str(self.root / "state.db"),
+                "namespace": "vault",
+                "session_archive": {
+                    "enabled": True,
+                    "root": "Sessions/Hermes",
+                    "state_db": str(self.root / "archive_state.db"),
+                    "vault_root": str(self.root / "vault"),
+                    "worker": {
+                        "enabled": True,
+                        "poll_seconds": 0.2,
+                        "max_sessions_per_run": 1,
+                        "max_seconds": 10,
+                        "lease_seconds": 60,
+                        "heartbeat_seconds": 5,
+                        "idle_after_seconds": 0,
+                    },
+                    "index": {
+                        "namespace": "hermes_archive",
+                        "manifest_path": str(self.root / "sessions-index.json"),
+                        "queue_enabled": True,
+                        "worker_enabled": False,
+                    },
+                },
+            }
+        )
+        archive_db = Path(self.cfg.session_archive["state_db"])
+        conn = sqlite3.connect(archive_db)
+        conn.execute(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, "
+            "started_at REAL, last_activity_at REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "session_id TEXT, role TEXT, content TEXT, timestamp REAL)"
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self) -> None:
+        stop_archive_worker(timeout=2.0)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _add_session(self, session_id: str, message_count: int = 1) -> int:
+        conn = sqlite3.connect(self.cfg.session_archive["state_db"])
+        try:
+            ts = 1700000000.0
+            conn.execute(
+                "INSERT INTO sessions VALUES (?,?,?,?)",
+                (session_id, session_id, ts, ts),
+            )
+            last_id = 0
+            for i in range(message_count):
+                cur = conn.execute(
+                    "INSERT INTO messages (session_id, role, content, timestamp) "
+                    "VALUES (?,?,?,?)",
+                    (session_id, "user", f"{session_id} message {i}", ts + i),
+                )
+                last_id = int(cur.lastrowid)
+            conn.commit()
+            return last_id
+        finally:
+            conn.close()
+
+    def _enqueue(self, session_id: str, last_message_id: int, count: int = 1) -> None:
+        with Ledger(self.cfg.ledger_path) as ledger:
+            ledger.enqueue_archive(
+                session_id,
+                content_hash=f"h-{session_id}",
+                message_count=count,
+                last_message_id=last_message_id,
+            )
+
+    def _wait_done(self, session_id: str, timeout: float = 8.0) -> dict:
+        deadline = time.time() + timeout
+        stats: dict = {}
+        while time.time() < deadline:
+            stats = archive_worker_stats(self.cfg)
+            if stats.get("ok") and stats.get("counts", {}).get("done"):
+                return stats
+            time.sleep(0.05)
+        self.fail(f"archive worker did not finish {session_id}: {stats}")
+        return stats
+
+    def _worker_threads(self) -> list[threading.Thread]:
+        return [t for t in threading.enumerate() if t.name == "hermes-archive-worker"]
+
+    def test_start_processes_pending_job_and_blocks_duplicates(self) -> None:
+        last = self._add_session("s1", 2)
+        self._enqueue("s1", last, 2)
+
+        self.assertTrue(start_archive_worker(self.cfg))
+        self.assertTrue(start_archive_worker(self.cfg))
+        self.assertEqual(len(self._worker_threads()), 1, self._worker_threads())
+
+        stats = self._wait_done("s1")
+        self.assertTrue(stats["running"])
+        self.assertEqual(stats["counts"].get("done"), 1, stats)
+        with Ledger(self.cfg.ledger_path) as ledger:
+            index = ledger.archive_index_get("s1")
+        self.assertIsNotNone(index, "archive index row missing")
+        self.assertTrue(Path(str(index["path"])).exists(), index["path"])
+
+    def test_worker_sleeps_when_idle_then_processes_new_session(self) -> None:
+        self.assertTrue(start_archive_worker(self.cfg))
+        time.sleep(0.7)
+        stats = archive_worker_stats(self.cfg)
+        self.assertTrue(stats["running"], stats)
+        self.assertEqual(stats["pending"], 0, stats)
+
+        self._add_session("s2", 2)
+        stats = self._wait_done("s2")
+        self.assertTrue(stats["running"])
+        self.assertEqual(stats["counts"].get("done"), 1, stats)
+        with Ledger(self.cfg.ledger_path) as ledger:
+            self.assertIsNotNone(ledger.archive_index_get("s2"))
+
+    def test_resource_gate_defers_job_until_clear(self) -> None:
+        last = self._add_session("s1", 1)
+        self._enqueue("s1", last, 1)
+        blocked = {
+            "ok": False,
+            "reasons": ["test_pressure"],
+            "load1": 99.0,
+            "memory_used_pct": 99.0,
+            "vault_free_pct": 100.0,
+        }
+        with patch.object(ArchiveWorker, "_resource_ok", return_value=blocked):
+            self.assertTrue(start_archive_worker(self.cfg))
+            time.sleep(1.0)
+            stats = archive_worker_stats(self.cfg)
+            self.assertTrue(stats["running"], stats)
+            self.assertEqual(stats["counts"].get("pending"), 1, stats)
+            self.assertNotIn("done", stats["counts"], stats)
+
+        # Resource pressure clears; the same persistent worker must pick it up.
+        stats = self._wait_done("s1")
+        self.assertEqual(stats["counts"].get("done"), 1, stats)
+
+    def test_stop_is_clean_and_restart_recovers(self) -> None:
+        last = self._add_session("s1", 1)
+        self._enqueue("s1", last, 1)
+        self.assertTrue(start_archive_worker(self.cfg))
+        self._wait_done("s1")
+
+        stop_archive_worker(timeout=2.0)
+        self.assertFalse(archive_worker_stats(self.cfg)["running"])
+        self.assertEqual(len(self._worker_threads()), 0)
+
+        # Restart must start one new worker and recover the new backlog.
+        self._add_session("s2", 1)
+        self.assertTrue(start_archive_worker(self.cfg))
+        self.assertEqual(len(self._worker_threads()), 1)
+        stats = self._wait_done("s2")
+        self.assertTrue(stats["running"])
+        self.assertEqual(stats["counts"].get("done"), 1, stats)
+        stop_archive_worker(timeout=2.0)
+
+    def test_resource_ok_uses_existing_performance_limits(self) -> None:
+        worker = ArchiveWorker(self.cfg)
+        with patch(
+            "memory_center.performance.current_usage",
+            return_value={"load1": 9.0, "memory_used_pct": 99.0},
+        ):
+            gate = worker._resource_ok()
+        self.assertFalse(gate["ok"], gate)
+        self.assertTrue(any("load1" in reason for reason in gate["reasons"]), gate)
+        self.assertTrue(
+            any("memory_used" in reason for reason in gate["reasons"]), gate
+        )
 
 
 class ArchiveWorkerDrainTest(unittest.TestCase):
