@@ -1561,3 +1561,10 @@ $PY -m memory_center.secret_entry list
 ```
 
 Rollback: restore `config.yaml.bak.*`, restart the same two services, and run `secret_entry doctor` / `list` again. No new credential features, no core memory engine changes, and no additional architecture/services/dependencies are introduced by these steps.
+
+### 24 — Point 9: dashboard commit and final activation gate (2026-12-15)
+
+- Dashboard changes committed as `ae4c204` on `main` (`HANDOVER.md`, `dashboard/dist/index.js`, `dashboard/plugin_api.py`; 395 insertions, 59 deletions).
+- `node --check dashboard/dist/index.js`, `python3 -m py_compile dashboard/plugin_api.py` and `git diff --check` pass; the working tree is clean after the commit.
+- Secret Vault remains frozen at 4bdb858: no credential features were added and its successful validation was not repeated. Core memory engine was not modified.
+- Production services were not restarted. The final activation commands in section 23 are prepared but not executed; the activation approval gate is the stop point.
