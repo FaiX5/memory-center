@@ -252,13 +252,16 @@ def search(
     if not q.strip():
         return {"ok": False, "error": "query is required", "result": None}
     cfg = _cfg()
-    result = retriever.retrieve(
-        cfg,
-        q,
-        limit=limit,
-        include_archives=include_archives,
-        include_proposed=include_proposed,
-    )
+    try:
+        result = retriever.retrieve(
+            cfg,
+            q,
+            limit=limit,
+            include_archives=include_archives,
+            include_proposed=include_proposed,
+        )
+    except Exception as exc:  # noqa: BLE001 - dashboard must return a usable error
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "result": None}
     return {"ok": True, "query": q, "result": result}
 
 
@@ -270,18 +273,21 @@ def history_search(
 ) -> dict[str, Any]:
     if not q.strip():
         return {"ok": False, "error": "query is required", "result": None}
-    result = tools.history_search(
-        _cfg(),
-        q,
-        limit=limit,
-        include_transcripts=include_transcripts,
-    )
+    try:
+        result = tools.history_search(
+            _cfg(),
+            q,
+            limit=limit,
+            include_transcripts=include_transcripts,
+        )
+    except Exception as exc:  # noqa: BLE001 - dashboard must return a usable error
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "result": None}
     return {"ok": True, "query": q, "result": result}
 
 
 @router.get("/history")
 def history(limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
-    con = _ro(STATE_DB)
+    con = _ro(_state_path())
     if con is None:
         return {"ok": False, "error": "state.db not found", "sessions": []}
     try:
@@ -314,7 +320,7 @@ def history(limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
 
 @router.get("/activity")
 def activity(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
-    con = _ro(LEDGER)
+    con = _ro(_ledger_path())
     if con is None:
         return {"ok": True, "present": False, "events": [],
                 "status": "no ledger yet; it is created on first use"}
