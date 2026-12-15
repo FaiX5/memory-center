@@ -1517,7 +1517,7 @@ Expected: `ActiveState=active`, `SubState=running`, a new `ExecMainStartTimestam
 - Production origin 9119 was not restarted (operator instruction). It still serves the pre-activation API build; the validated build is the repo build and will be loaded by the final activation restart. Production API `/history` without a session returns HTTP 401, as expected for the auth-gated production origin.
 - Verdict: dashboard verification PASS. Commit is the next action; Secret Vault remains frozen at 4bdb858 and was not retested.
 
-### 23 — Secret Vault usage and final production activation commands (prepared, not executed)
+### 23 — Secret Vault usage and final production activation commands (prepared, then applied 2026-12-15)
 
 Secret Vault CLI (frozen at 4bdb858; run with the venv Python that has `cryptography`):
 
@@ -1536,7 +1536,7 @@ $PY -m memory_center.secret_entry revoke sec_0011223344556677
 
 The `add`, `update` and `grant` prompts read the value with `getpass`; the CLI never takes a secret on argv and never prints one. `list` returns metadata only. The assistant tools are `secret_list` (metadata, no values) and `secret_use` (`grant_id`, `url`, optional `body`/`content_type`); the grant binds method, origin, path prefix, header and prefix server-side, and the response is truncated/redacted.
 
-Final production activation (prepared only; not executed — stop at the approval gate):
+Final production activation (prepared; config applied 2026-12-15; operator restart pending):
 
 ```
 # 1. Back up config and the vault/key/grants files (paths from `secret_entry doctor`).
@@ -1567,4 +1567,15 @@ Rollback: restore `config.yaml.bak.*`, restart the same two services, and run `s
 - Dashboard changes committed as `ae4c204` on `main` (`HANDOVER.md`, `dashboard/dist/index.js`, `dashboard/plugin_api.py`; 395 insertions, 59 deletions).
 - `node --check dashboard/dist/index.js`, `python3 -m py_compile dashboard/plugin_api.py` and `git diff --check` pass; the working tree is clean after the commit.
 - Secret Vault remains frozen at 4bdb858: no credential features were added and its successful validation was not repeated. Core memory engine was not modified.
-- Production services were not restarted. The final activation commands in section 23 are prepared but not executed; the activation approval gate is the stop point.
+- At section 24 the activation gate was still open. Production activation was then applied on 2026-12-15: the Secret Vault block was added to the config, the pre-change backup was prepared, and the operator will restart the gateway/dashboard manually. Post-restart verification and the final freeze tag are recorded in section 25.
+
+### 25 — Point 10: final production activation applied; restart and verification pending (2026-12-15)
+
+- Accepted/frozen implementation commits: Secret Vault `4bdb858`; dashboard `ae4c204`; HANDOVER `4091a69`. The working tree was clean at acceptance.
+- Configuration backup: `/home/admin/.hermes/backups/config/config.yaml.bak.20261215233642`, mode 600, SHA-256 `dd920083bf0ed5a41aadafa4b4ac978239839276cae9fdcaea8fc387ac02e2bc`. The diff against the active config is exactly the new `secret_vault` block.
+- Applied configuration under `plugins.entries.memory_center.settings.secret_vault`: `enabled: true`, `allow_assistant_run: true`, `allow_private_origins: false`. Paths remain the frozen defaults: `/home/admin/.hermes/secrets/vault.json`, `vault.key`, `grants.json`.
+- `secret_entry doctor` after the change: enabled true, assistant use true, private origins false, 0 secrets, 0 grants; vault/key/grants files not yet created. No secrets or grants were invented; scoped grants must be issued per target with `secret_entry grant`.
+- Services were not restarted by the assistant. The operator will restart `hermes-gateway.service` and `hermes-dashboard.service` manually.
+- Post-restart verification (assistant will run after the operator confirms): `systemctl --user is-active hermes-gateway.service hermes-dashboard.service`; dashboard `http://127.0.0.1:9119/memory-center` HTTP 200; open all seven tabs (Overview, Memories, Search, History, Activity, Health, Projects); smoke-test existing memory read/search and the Memories tab; `secret_entry doctor` (enabled true, counts stable) and `secret_entry list` (metadata only). After verification, tag the final commit `production-2026-12-15`.
+- Rollback: restore `/home/admin/.hermes/backups/config/config.yaml.bak.20261215233642` to `/home/admin/.hermes/config.yaml` (or set the three `secret_vault` keys back), restart the two services, and run `secret_entry doctor` / `list`. If any secrets/grants were created during the test window, revoke/remove them first; do not delete `vault.key` unless intentionally destroying the vault.
+- Freeze: no further feature development. After the operator restart and post-restart verification, tag the final commit `production-2026-12-15`. Future changes only for actual usability defects or explicit requests.
