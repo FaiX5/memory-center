@@ -191,12 +191,29 @@ DEFAULTS: dict[str, Any] = {
                     "**/.obsidian/**",
                     "**/_memory_center/**",
                     "**/quarantine/**",
-                    "**/_backup_stubs/**",
+                    "**/backup_stubs/**",
                     "**/transcripts/**",
                     "**/Sessions/Hermes/**",
                 ],
             },
-        },
+    },
+    # Encrypted-at-rest secrets. Inert by default: the plugin must be enabled
+    # and this block must set enabled: true. Values live outside the Obsidian
+    # vault (default ~/.hermes/secrets) and are encrypted with a Fernet key in
+    # a 0600 key file. Plaintext is never written to the vault file.
+    "secret_vault": {
+        "enabled": False,
+        "vault_path": "@hermes@/secrets/vault.json",
+        "key_path": "@hermes@/secrets/vault.key",
+        "auto_capture": True,
+        "detect_generic": True,
+        "generic_min_length": 32,
+        "generic_min_entropy": 4.0,
+        "min_value_length": 1,
+        "staging_ttl_seconds": 600,
+        "pending_ttl_seconds": 120,
+        "log_filter_refresh_seconds": 60,
+    },
 }
 
 
@@ -278,6 +295,7 @@ class Config:
     history_search: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["history_search"]))
     automatic_extraction: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["automatic_extraction"]))
     session_archive: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["session_archive"]))
+    secret_vault: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["secret_vault"]))
 
     def __post_init__(self) -> None:
         """Expand "~", HERMES_HOME placeholders and env-independent paths."""
@@ -295,6 +313,11 @@ class Config:
         session_indexer = self.session_archive.get("indexer") or {}
         if session_indexer.get("manifest_path"):
             session_indexer["manifest_path"] = _expand_path(session_indexer["manifest_path"])
+        self.secret_vault = copy.deepcopy(self.secret_vault)
+        if self.secret_vault.get("vault_path"):
+            self.secret_vault["vault_path"] = _expand_path(self.secret_vault["vault_path"])
+        if self.secret_vault.get("key_path"):
+            self.secret_vault["key_path"] = _expand_path(self.secret_vault["key_path"])
         self.history_search = copy.deepcopy(self.history_search)
 
     @classmethod
@@ -325,6 +348,9 @@ class Config:
             ),
             session_archive=copy.deepcopy(
                 _deep_merge(DEFAULTS["session_archive"], raw.get("session_archive") or {})
+            ),
+            secret_vault=copy.deepcopy(
+                _deep_merge(DEFAULTS["secret_vault"], raw.get("secret_vault") or {})
             ),
         )
 

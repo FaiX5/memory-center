@@ -1383,16 +1383,29 @@ If the user session lacks the systemd user bus: `export XDG_RUNTIME_DIR=/run/use
 - The new tests exercise the real worker loop and the real ledger/state/vault code against temporary paths. They do not run against the production ledger and do not alter it. The only ledger backup from earlier diagnostics remains `/tmp/ledger.backup.before-archive-worker.<epoch>`; no production mutation was made by the fix.
 - No config change, no new dependency, no new service. The worker uses the existing ledger, state DB, vault, scan and checkpoint code.
 
-**Point 4 live follow-up (required after the operator restart; not yet done):**
-1. After restart, confirm a single `hermes-archive-worker` thread exists (e.g. `ps -T`/py-spy/thread dump), that it is idle between work, and that `start_archive_worker` did not create duplicates across ticks.
-2. Confirm the backlog advances: 223541 `archive_index`/checkpoint moves past 946/37639 toward the latest 1044/37723, job 456 or the newest job reaches `done`, and the transcript/card gains the tail messages. Then re-run `/search` or `history_search` for a recent TestComet message and check the `archived` flag/card freshness.
-3. If the worker starts, drains the backlog, and the card/checkpoint stay fresh with no duplicate threads, point 4 becomes PASS. If it fails to start, duplicate, or leaves the tail behind, point 4 is FAIL and Phase 6 stays open.
+**Point 4 — LIVE VALIDATION: PASS (2026-12-15, after the manual gateway restart).**
 
-**Point 5 measurement plan (after the restart; not yet run):**
-- Measure comparable response times with background processing active vs idle: same model/params/prompt, at least 5 samples per condition, median/p50/p95 and min/max. Use the trivial “Say ok and nothing else” and the TestComet retrieval prompt as before, but record both conditions and the worker state at sample time.
-- Separately measure plugin overhead: hook/worker wall time, queue wait, extraction/archive job duration, and any CPU delta during idle vs active; keep it separate from provider latency.
-- Separately measure provider latency: model request/TTFT/full response time with background processing idle, then with it active. Do not attribute the ~13 s model response to the memory plugin without evidence. The current `/tmp/mc_latency_live.txt` is post-enable only (trivial median 12,899 ms; retrieval median 12,737.6 ms), with no before-enable baseline.
-- Verdict rule: point 5 passes only if active-vs-idle response is comparable (no material regression) and the separately measured plugin overhead is bounded/negligible relative to provider latency. If background processing adds a measurable regression, point 5 is PARTIAL/FAIL; do not close Phase 6.
+Evidence (all live, read-only ledger/state/vault reads plus the oneshot idle test):
+- Single persistent worker: gateway PID 1432 has exactly one `hermes-archive-` thread (tid 1978); `archive_workers=1`. No duplicate threads across ticks.
+- Backlog drained: job 456 for 223541 is `done` (1579 messages, last 38286, finished 06:02:04). `archive_index` for 223541 is `indexed` (1551 messages, last 38286, indexed_at 06:02:03); its transcript has 1551 `### message` markers / 700,034 bytes (mtime 06:02:02). Global archive queue: 184 done, 0 pending. Global checkpoint advanced to last_message_id 38434 / 060056 (updated 06:10:00).
+- Live catch-up: job 918 for 060056 is `done` (135 messages, last 38429, finished 06:09:34). The 060056 transcript has 136 `### message` markers / 58,705 bytes (mtime 06:09:44), with `.summaries.md` and `_index/20261215_060056_d6b07639.md` present.
+- Idle processing test (no chat after the turn): oneshot session `local-7ac33c3497935af91350a40b543f28fddb88daa5a55797fa95355b1b21dc0c23` ("Say idle archive proof and nothing else."). Its extraction job 101 and archive job 1271 both reached `done` (2 messages, last 38422) within ~0.5 s of turn end with no subsequent user message. Transcript: 439 bytes / 2 markers; `.summaries.md` and `_index/...md` card exist. `history_search("idle archive proof")` returns the transcript (9 matches) and both messages (user + assistant), plus the summaries card.
+- Queue health at handoff: archive 184 done / 0 pending; extraction 73 done / 10 historical failed (all from 2026-12-13, attempts 0, `'tuple' object has no attribute 'memory_id'`; not retried and not current). No new extraction failures during live validation.
+- Note: `sessions.archived` remains 0 in the state DB. The plugin does not write that column; it is a Hermes session flag, not the memory-archive indicator. The authoritative evidence is `archive_jobs` done + `archive_index` indexed + transcript/summaries/index card + `history_search` hits, all present above.
+
+Point 4 PASS criterion: worker starts, drains backlog, stays fresh, no duplicate threads. All true. Point 4 PASS; Point 5 measured PASS below; Phase 6 is CLOSED and the core memory implementation is FROZEN.
+
+**Point 5 — LIVE VALIDATION: PASS (2026-12-15, after the manual gateway restart).**
+
+Evidence (24 samples, `/tmp/mc_matrix.py` → `/tmp/mc_matrix.jsonl`; 13 idle / 11 active; ≥5 per prompt; same model/params; trivial prompt + TestComet retrieval). Classification: idle = indexer CPU <5% and archive/extraction queue clean (done/failed only); active = indexer CPU >5% or a pending/running archive/extraction job at sample start.
+
+- Idle (n=13; P1 n=8, P2 n=5): wall p50 9.015 s (7.739–20.927), TTFT p50 4.455 s (3.397–16.932), provider duration p50 5,615 ms (4,358–17,631), plugin retrieve p50 103 ms (93–127), indexer CPU 0.0–0.2%, gateway CPU 14.2–28.5%.
+- Active (n=11; P1 n=6, P2 n=5): wall p50 8.371 s (7.157–12.704), TTFT p50 4.471 s (2.888–8.340), provider duration p50 4,983 ms (3,402–9,202), plugin retrieve p50 104 ms (83–621), indexer CPU 0–179.9%, gateway CPU 15.2–197.5%.
+- Indexer-active subset (4 samples; indexer 69.6–179.9%, gateway 98.8–197.5%): wall p50 10.466 s, provider p50 6,249.5 ms, retrieve p50 191 ms (max 621). Queue-active subset (7 samples; indexer ≤20%, queue backlog 2–8): wall p50 8.190 s, provider p50 4,883 ms, retrieve p50 98 ms (max 212).
+- Plugin overhead is bounded: 83–127 ms idle, 83–621 ms active; the 621 ms sample is the only indexer-heavy retrieval (indexer 179.9%) and its provider duration was 6,249 ms. Provider latency dominates (3.4–17.6 s); no active-vs-idle material regression (active wall p50 8.371 vs idle 9.015; provider p50 4,983 vs 5,615). The 15.1 s and 20.9 s idle samples are provider spikes with clean queues/indexer 0 and 96–101 ms retrieval, not plugin overhead.
+- Verdict: PASS. Active vs idle is comparable; separately measured plugin overhead is ≤0.62 s max (indexer load) and normally ~0.1 s, negligible against provider 3.4–17.6 s. Caveat: sequential, not randomized sampling; n=11/13; provider variance is high; the result is descriptive, not a significance test. The 102 regression tests and earlier points were not repeated.
+
+Point 5 PASS criterion: active-vs-idle comparable and separately measured plugin overhead bounded/negligible relative to provider latency. Both true. The earlier plan is superseded by this measurement.
 
 **Restart command for approval (external, run by the operator, not by this session):**
 ```bash
@@ -1403,4 +1416,4 @@ journalctl --user -u hermes-gateway.service -n 120 --no-pager
 ```
 Expected: `ActiveState=active`, `SubState=running`, a new `ExecMainStartTimestamp`/MainPID, and a new `hermes-archive-worker` thread plus the extraction worker. Do not restart again for this fix; validate only points 4 and 5 after it.
 
-**Phase 6: remains OPEN and NOT frozen.** The fix is committed; live verification of points 4 and 5 is the remaining gate. If both pass, close Phase 6 and freeze the core memory implementation, then proceed to the encrypted Secret Vault and dashboard repairs/enhancements with no additional core memory features.
+**Phase 6: CLOSED and core memory implementation FROZEN (2026-12-15).** Points 4 and 5 both pass live; the fix is committed and verified. No further core memory development unless an actual usability defect is demonstrated. Proceed to the encrypted Secret Vault, then dashboard repairs/enhancements, with no additional core memory features.
