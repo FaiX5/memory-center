@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -28,6 +29,7 @@ from .types import Note, SearchHit, SearchResult
 MAX_BODY_CHARS = 20000
 MAX_SNIPPET_CHARS = 400
 FTS_MAX_TERMS = 16
+log = logging.getLogger("memory_center.tools")
 _CONTENT_TYPE_RE = re.compile(
     r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+/[!#$%&'*+\-.^_`|~0-9A-Za-z+]+"
     r"(?:[ \t]*;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^;\r\n]*)*"
@@ -1295,6 +1297,12 @@ def memory_write_handler(
     memory_id: str = "",
     merge: bool = False,
 ) -> dict[str, Any]:
+    cfg = _cfg()
+    if _body_has_secret(cfg, title) or _body_has_secret(cfg, body):
+        return {
+            "ok": False,
+            "error": "refusing to store a credential in memory; use the encrypted Secret Vault handle instead",
+        }
     return memory_write_tool(
         _cfg(),
         memory_type=memory_type,
@@ -1320,6 +1328,12 @@ def memory_update_handler(
     reason: str = "correction",
     merge: bool = False,
 ) -> dict[str, Any]:
+    cfg = _cfg()
+    if _body_has_secret(cfg, title) or _body_has_secret(cfg, body):
+        return {
+            "ok": False,
+            "error": "refusing to store a credential in memory; use the encrypted Secret Vault handle instead",
+        }
     return memory_update_tool(
         _cfg(),
         memory_id=memory_id,
@@ -1343,6 +1357,12 @@ def memory_propose_handler(
     project: str = "",
     memory_id: str = "",
 ) -> dict[str, Any]:
+    cfg = _cfg()
+    if _body_has_secret(cfg, title) or _body_has_secret(cfg, body):
+        return {
+            "ok": False,
+            "error": "refusing to store a credential in memory; use the encrypted Secret Vault handle instead",
+        }
     return memory_propose_tool(
         _cfg(),
         memory_type=memory_type,
@@ -1377,6 +1397,18 @@ def _secret_cfg(cfg: Config | None = None) -> Config:
     return cfg
 
 
+def _body_has_secret(cfg: Config | None, text: str | None) -> bool:
+    """True when *text* contains a stored credential value (fail closed)."""
+    if not text:
+        return False
+    try:
+        entries = secret_vault.all_values(cfg or _cfg())
+    except Exception:
+        log.warning("memory write blocked: cannot read the secret vault to verify the body")
+        return True
+    return any(value and value in text for _, value in entries)
+
+
 def secret_list_handler(cfg: Config | None = None) -> dict[str, Any]:
     """Return secret metadata only.  Values and plaintext are never returned."""
     cfg = cfg or _cfg()
@@ -1398,6 +1430,7 @@ def secret_list_handler(cfg: Config | None = None) -> dict[str, Any]:
                 "kind": item.kind,
                 "label": item.label,
                 "username": getattr(item, "username", ""),
+                "status": getattr(item, "status", "active"),
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
                 "last_used_at": item.last_used_at,
@@ -1436,6 +1469,13 @@ def secret_use_handler(
         grant = secret_auth.get_grant(cfg, grant_id)
         if grant is None:
             return {"ok": False, "error": "unknown grant"}
+        # Pending entries are stored but not usable; usage stays separately authorized.
+        try:
+            meta = next((m for m in secret_vault.list_meta(cfg) if m.handle == grant.handle), None)
+        except Exception:
+            return {"ok": False, "error": "vault unavailable"}
+        if meta is None or getattr(meta, "status", "active") != "active":
+            return {"ok": False, "error": "secret is pending confirmation; confirm its service before use"}
         # Authorize and consume atomically before making the request.
         consumed = secret_auth.consume_and_check(
             cfg,
