@@ -554,5 +554,214 @@ class IndexRepairGuardTests(unittest.TestCase):
         self.assertEqual(manifest["queue"][1]["status"], "pending")
 
 
+class ArchiveIndexProfileMigrationTests(unittest.TestCase):
+    """A ledger created before archive_index.profile must migrate on open.
+
+    Regression: the column was missing from both the CREATE TABLE and
+    _ensure_columns, so opening such a ledger — and any archive_index_upsert —
+    failed with "table archive_index has no column named profile".
+    """
+
+    LEGACY_JOBS = """
+        CREATE TABLE jobs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          status TEXT NOT NULL,
+          total INTEGER NOT NULL DEFAULT 0,
+          processed INTEGER NOT NULL DEFAULT 0,
+          failed INTEGER NOT NULL DEFAULT 0,
+          started_at REAL NOT NULL,
+          finished_at REAL,
+          error TEXT NOT NULL DEFAULT ''
+        );
+    """
+
+    LEGACY_ARCHIVE_JOBS = """
+        CREATE TABLE archive_jobs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          run_after REAL NOT NULL DEFAULT 0,
+          worker TEXT,
+          started_at REAL,
+          updated_at REAL NOT NULL,
+          last_error TEXT NOT NULL DEFAULT '',
+          content_hash TEXT,
+          message_count INTEGER NOT NULL DEFAULT 0,
+          last_message_id INTEGER NOT NULL DEFAULT 0,
+          lease_expires_at REAL,
+          lease_token TEXT,
+          last_attempt_at REAL,
+          finished_at REAL,
+          profile TEXT NOT NULL DEFAULT 'default'
+        );
+    """
+
+    LEGACY_ARCHIVE_INDEX = """
+        CREATE TABLE archive_index (
+          session_id TEXT PRIMARY KEY,
+          path TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          message_count INTEGER NOT NULL DEFAULT 0,
+          last_message_id INTEGER NOT NULL DEFAULT 0,
+          updated_at REAL NOT NULL,
+          summary_path TEXT NOT NULL DEFAULT '',
+          summary_hash TEXT NOT NULL DEFAULT '',
+          index_status TEXT NOT NULL DEFAULT 'not_indexed',
+          index_attempts INTEGER NOT NULL DEFAULT 0,
+          indexed_at REAL,
+          last_error TEXT NOT NULL DEFAULT '',
+          index_path TEXT NOT NULL DEFAULT '',
+          index_hash TEXT NOT NULL DEFAULT ''
+        );
+    """
+
+    def test_legacy_archive_index_gains_profile_and_backfills(self):
+        from memory_center.ledger import Ledger
+
+        tmp = Path(tempfile.mkdtemp(prefix="mc-archive-profile-migration-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        ledger_path = tmp / "ledger.sqlite3"
+
+        # Old-schema copy: archive_index without profile, archive_jobs with it.
+        conn = sqlite3.connect(ledger_path)
+        conn.executescript(
+            self.LEGACY_JOBS
+            + "\n"
+            + self.LEGACY_ARCHIVE_JOBS
+            + "\n"
+            + self.LEGACY_ARCHIVE_INDEX
+        )
+        conn.executemany(
+            "INSERT INTO archive_jobs(session_id, status, updated_at, profile)"
+            " VALUES(?, 'done', ?, ?)",
+            [
+                ("s-rasp", 100.0, "raspicoder"),
+                ("s-default", 101.0, "default"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO archive_index(session_id, path, content_hash, message_count,"
+            " last_message_id, updated_at) VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                ("s-rasp", "/tmp/a.md", "h1", 3, 10, 100.0),
+                ("s-default", "/tmp/b.md", "h2", 2, 7, 101.0),
+                ("s-orphan", "/tmp/c.md", "h3", 1, 2, 102.0),
+            ],
+        )
+        conn.commit()
+        before_jobs = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        before_archive_jobs = conn.execute("SELECT COUNT(*) FROM archive_jobs").fetchone()[0]
+        before_index = conn.execute("SELECT COUNT(*) FROM archive_index").fetchone()[0]
+        self.assertEqual(before_jobs, 0)
+        self.assertEqual(before_archive_jobs, 2)
+        self.assertEqual(before_index, 3)
+        conn.close()
+
+        with Ledger(str(ledger_path)) as ledger:
+            conn = ledger.connect()
+            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(archive_index)")}
+            self.assertIn("profile", columns)
+
+            # counts unchanged by the migration
+            self.assertEqual(ledger.counts()["jobs"], before_jobs)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM archive_jobs").fetchone()[0],
+                before_archive_jobs,
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM archive_index").fetchone()[0], before_index
+            )
+
+            profiles = dict(
+                conn.execute("SELECT session_id, profile FROM archive_index ORDER BY session_id")
+            )
+            self.assertEqual(
+                profiles,
+                {"s-default": "default", "s-orphan": "default", "s-rasp": "raspicoder"},
+            )
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+            # the original failure: upsert must now work and keep the profile
+            ledger.archive_index_upsert(
+                "s-rasp",
+                path="/tmp/a.md",
+                content_hash="h1",
+                message_count=3,
+                last_message_id=10,
+                profile="raspicoder",
+            )
+            self.assertEqual(ledger.counts()["jobs"], before_jobs)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM archive_index").fetchone()[0], before_index
+            )
+            index = ledger.archive_index_get("s-rasp")
+            assert index is not None
+            self.assertEqual(index["profile"], "raspicoder")
+            self.assertEqual(index["path"], "/tmp/a.md")
+            self.assertEqual(index["content_hash"], "h1")
+            self.assertEqual(index["message_count"], 3)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+        # brand-new ledgers carry the column too
+        fresh_path = tmp / "fresh.sqlite3"
+        with Ledger(str(fresh_path)) as fresh:
+            fresh.archive_index_upsert(
+                "s-new",
+                path="/tmp/n.md",
+                content_hash="h4",
+                message_count=1,
+                last_message_id=3,
+                profile="raspicoder",
+            )
+            new_index = fresh.archive_index_get("s-new")
+            assert new_index is not None
+            self.assertEqual(new_index["profile"], "raspicoder")
+            self.assertEqual(
+                fresh.connect().execute("PRAGMA integrity_check").fetchone()[0], "ok"
+            )
+
+    def test_upsert_without_profile_preserves_existing_profile(self):
+        from memory_center.ledger import Ledger
+
+        tmp = Path(tempfile.mkdtemp(prefix="mc-archive-profile-keep-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with Ledger(str(tmp / "ledger.sqlite3")) as ledger:
+            ledger.archive_index_upsert(
+                "s-rasp",
+                path="/tmp/a.md",
+                content_hash="h1",
+                message_count=1,
+                last_message_id=1,
+                profile="raspicoder",
+            )
+            # Follow-up writes from callers that omit profile must not
+            # downgrade an existing row to the default profile.
+            ledger.archive_index_upsert(
+                "s-rasp",
+                path="/tmp/a2.md",
+                content_hash="h2",
+                message_count=2,
+                last_message_id=2,
+            )
+            index = ledger.archive_index_get("s-rasp")
+            assert index is not None
+            self.assertEqual(index["profile"], "raspicoder")
+            self.assertEqual(index["path"], "/tmp/a2.md")
+
+            # A genuinely new row still defaults to 'default'.
+            ledger.archive_index_upsert(
+                "s-new",
+                path="/tmp/b.md",
+                content_hash="h3",
+                message_count=1,
+                last_message_id=1,
+            )
+            new_index = ledger.archive_index_get("s-new")
+            assert new_index is not None
+            self.assertEqual(new_index["profile"], "default")
+
+
 if __name__ == "__main__":
     unittest.main()

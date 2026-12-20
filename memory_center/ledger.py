@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS archive_checkpoint (
 );
 CREATE TABLE IF NOT EXISTS archive_index (
   session_id TEXT PRIMARY KEY,
+  profile TEXT NOT NULL DEFAULT 'default',
   path TEXT NOT NULL,
   content_hash TEXT NOT NULL,
   message_count INTEGER NOT NULL DEFAULT 0,
@@ -259,6 +260,7 @@ class Ledger:
                 "finished_at": "REAL",
             },
             "archive_index": {
+                "profile": "TEXT NOT NULL DEFAULT 'default'",
                 "summary_path": "TEXT NOT NULL DEFAULT ''",
                 "summary_hash": "TEXT NOT NULL DEFAULT ''",
                 "index_status": "TEXT NOT NULL DEFAULT 'not_indexed'",
@@ -277,6 +279,23 @@ class Ledger:
             for column, ddl in columns.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        # archive_index.profile is new, so older ledgers carry no profile for
+        # indexed sessions. Derive it from the matching archive_jobs row (one
+        # per session_id), defaulting to 'default'. Only rows still on the
+        # default/empty value are rewritten, so re-opening stays idempotent
+        # and never overwrites a profile the index already carries.
+        conn.execute(
+            "UPDATE archive_index"
+            " SET profile = COALESCE(("
+            "   SELECT aj.profile FROM archive_jobs aj"
+            "    WHERE aj.session_id = archive_index.session_id"
+            "      AND aj.profile IS NOT NULL AND aj.profile <> ''),"
+            "   'default')"
+            " WHERE (profile IS NULL OR profile = '' OR profile = 'default')"
+            "   AND EXISTS (SELECT 1 FROM archive_jobs aj"
+            "                WHERE aj.session_id = archive_index.session_id"
+            "                  AND aj.profile IS NOT NULL AND aj.profile <> 'default')"
+        )
         conn.commit()
 
     def close(self) -> None:
@@ -852,6 +871,15 @@ class Ledger:
         profile: str | None = None,
     ) -> None:
         conn = self.connect()
+        if not profile:
+            # Omit profile on an existing row must not downgrade it to the
+            # default profile; only new rows fall back to 'default'.
+            existing = conn.execute(
+                "SELECT profile FROM archive_index WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if existing is not None and str(existing["profile"] or ""):
+                profile = str(existing["profile"])
         conn.execute(
             "INSERT INTO archive_index(session_id, profile, path, content_hash, message_count, last_message_id,"
             " updated_at, summary_path, summary_hash, index_status, index_attempts, indexed_at, last_error,"
@@ -870,6 +898,7 @@ class Ledger:
             " index_hash=COALESCE(excluded.index_hash, archive_index.index_hash)",
             (
                 session_id,
+                profile or "default",
                 path,
                 content_hash,
                 int(message_count),
@@ -883,7 +912,6 @@ class Ledger:
                 last_error or "",
                 index_path or "",
                 index_hash or "",
-                profile or "default",
             ),
         )
         conn.commit()
