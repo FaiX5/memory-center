@@ -155,8 +155,9 @@ def _content_hash(text: str) -> str:
 
 
 def _state_db_path(cfg: Config) -> str:
-    path = getattr(cfg, "state_db", "") or ""
-    return path or os.path.join(os.environ.get("HERMES_HOME") or "~", "state.db")
+    from . import profiles
+
+    return profiles.resolve_state_db(cfg.profile or profiles.DEFAULT_PROFILE, cfg.state_db)
 
 
 def _readonly_state_db(cfg: Config) -> sqlite3.Connection | None:
@@ -942,7 +943,10 @@ def process_one(cfg: Config, worker_name: str = "extraction-worker") -> dict[str
     """Claim and process one pending job.  Returns a status dict."""
     try:
         with Ledger(cfg.ledger_path) as ledger:
-            job = ledger.next_extraction_job(worker_name)
+            job = ledger.next_extraction_job(
+                worker_name,
+                profile=str(getattr(cfg, "profile", "") or profiles.DEFAULT_PROFILE),
+            )
             if job is None:
                 return {"ok": True, "status": "idle"}
             if _resource_deferred(cfg):

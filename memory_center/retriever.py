@@ -9,13 +9,14 @@ Sources (automatic only unless a caller opts in):
 
 Local RAG is used for two things only: freshness checks (a cached row whose
 content_hash differs from the current vault note is stale and never injected)
-and optional semantic fusion when a caller supplies a query embedding. It is
-never a second authoritative copy of a note.
+and optional dense fusion when a configured embedder is available (Megamind
+over HTTP by default, or the local LiteRT model). It is never a second
+authoritative copy of a note.
 
 The retriever is fail-open and dependency-free (stdlib only) so it runs in the
 agent process, which may not have numpy or the LiteRT runtime. Optional dense
-retrieval is a separate, opt-in fallback: it loads the existing EmbeddingGemma
-model lazily, enforces memory/CPU limits, and is disabled unless configured.
+retrieval is a separate, opt-in fallback: it loads the configured embedder
+lazily, enforces memory/CPU limits, and is disabled unless configured.
 """
 
 from __future__ import annotations
@@ -127,6 +128,7 @@ PHRASE_BONUS = (
 _SEMANTIC_LOCK = threading.Lock()
 _SEMANTIC_ENGINE: Any = None
 _SEMANTIC_ENGINE_ERROR = ""
+_SEMANTIC_ENGINE_NAME = ""
 
 
 def _now() -> float:
@@ -723,14 +725,35 @@ def _semantic_resources_ok(settings: dict[str, Any]) -> tuple[bool, str]:
 
 
 def _semantic_engine(cfg: Any, settings: dict[str, Any]):
-    """Load the existing LiteRT EmbeddingGemma model once per process."""
-    global _SEMANTIC_ENGINE, _SEMANTIC_ENGINE_ERROR
+    """Load the configured dense embedder once per process."""
+    global _SEMANTIC_ENGINE, _SEMANTIC_ENGINE_ERROR, _SEMANTIC_ENGINE_NAME
     with _SEMANTIC_LOCK:
         if _SEMANTIC_ENGINE is not None:
             return _SEMANTIC_ENGINE, ""
         if _SEMANTIC_ENGINE_ERROR:
             return None, _SEMANTIC_ENGINE_ERROR
         try:
+            pre = getattr(cfg, "pre_llm", {}) or {}
+            semantic = pre.get("semantic_fallback") or {}
+            url = str(semantic.get("embedder_url") or "").strip()
+            if url:
+                from .http_embedder import HttpEmbedder
+
+                dimensions = int(
+                    semantic.get("dimensions")
+                    or (getattr(cfg, "indexer", {}) or {}).get("dimensions")
+                    or 384
+                )
+                _SEMANTIC_ENGINE = HttpEmbedder(
+                    base_url=url,
+                    dimensions=dimensions,
+                    timeout=max(1.0, settings["timeout_ms"] / 1000.0),
+                    document_prefix=str(semantic.get("document_prefix") or ""),
+                    query_prefix=str(semantic.get("query_prefix") or ""),
+                )
+                _SEMANTIC_ENGINE_NAME = "http_embedder"
+                _SEMANTIC_ENGINE_ERROR = ""
+                return _SEMANTIC_ENGINE, ""
             from ._local_rag import classes
 
             _, Embedder, _ = classes()
@@ -741,11 +764,67 @@ def _semantic_engine(cfg: Any, settings: dict[str, Any]):
                 dimensions=dimensions,
                 num_threads=min(settings["max_threads"], 2),
             )
+            _SEMANTIC_ENGINE_NAME = "embeddinggemma-litert"
             _SEMANTIC_ENGINE_ERROR = ""
             return _SEMANTIC_ENGINE, ""
         except Exception as exc:  # noqa: BLE001 - fail open, keep lexical working
             _SEMANTIC_ENGINE_ERROR = f"{type(exc).__name__}: {exc}"
             return None, _SEMANTIC_ENGINE_ERROR
+
+
+_SEMANTIC_INDEX: Any | None = None
+_SEMANTIC_INDEX_ERROR = ""
+
+
+def _semantic_index(cfg: Any, settings: dict[str, Any]):
+    """Return a ready SemanticIndex, or (None, reason).
+
+    The separate 768-d index is preferred whenever it exists and matches the
+    configured model/dimensions. It is never mixed with the original 512-d
+    rows.
+    """
+    global _SEMANTIC_INDEX
+    with _SEMANTIC_LOCK:
+        if _SEMANTIC_INDEX is not None:
+            return _SEMANTIC_INDEX, ""
+        try:
+            pre = getattr(cfg, "pre_llm", {}) or {}
+            semantic = pre.get("semantic_fallback") or {}
+            url = str(semantic.get("embedder_url") or "").strip()
+            path = str(semantic.get("index_path") or "").strip()
+            if not url:
+                return None, "semantic_embedder_unconfigured"
+            if not path:
+                return None, "semantic_index_not_configured"
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                return None, "semantic_index_not_built"
+            from .semantic_index import DEFAULT_MODEL, SemanticIndex
+
+            dimensions = int(
+                semantic.get("index_dimensions")
+                or semantic.get("dimensions")
+                or settings.get("semantic_dimensions")
+                or 768
+            )
+            model = str(semantic.get("index_model") or DEFAULT_MODEL)
+            index = SemanticIndex(
+                path,
+                dimensions=dimensions,
+                model=model,
+                base_url=url,
+                timeout=max(2.0, settings.get("timeout_ms", 4000) / 1000.0),
+                batch_size=4,
+                max_batch_tokens=2500,
+                retries=2,
+                max_chunk_tokens=800,
+            )
+            if not index.ready():
+                index.close()
+                return None, "semantic_index_not_ready"
+            _SEMANTIC_INDEX = index
+            return index, ""
+        except Exception as exc:  # noqa: BLE001 - fail open, keep lexical working
+            return None, f"{type(exc).__name__}: {exc}"
 
 
 def _semantic_search(
@@ -758,6 +837,19 @@ def _semantic_search(
     settings: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], str, str]:
     """Return (dense results, reason, engine name). Never raises."""
+    index, index_error = _semantic_index(cfg, settings)
+    if index is not None:
+        try:
+            results = index.search(
+                query,
+                limit=max(1, min(int(limit), int(max_results))),
+                min_score=float(min_semantic_score),
+            )
+            return results, "", "semantic_index"
+        except Exception as exc:  # noqa: BLE001
+            return [], f"semantic_index_error: {type(exc).__name__}: {exc}", ""
+    if index_error:
+        return [], index_error, ""
     engine, engine_error = _semantic_engine(cfg, settings)
     if engine is None:
         return [], engine_error or "semantic_unavailable", ""
@@ -836,7 +928,7 @@ def _semantic_search(
             }
         )
     scored.sort(key=lambda item: item["score"], reverse=True)
-    return scored[: max(1, min(int(limit), int(max_results)))], "", "embeddinggemma-litert"
+    return scored[: max(1, min(int(limit), int(max_results)))], "", _SEMANTIC_ENGINE_NAME or "embeddinggemma-litert"
 
 
 def _semantic_search_bounded(
@@ -878,6 +970,7 @@ def _semantic_search_bounded(
             min_semantic_score,
             timeout_ms,
             max_results,
+            settings,
         )
         return future.result(timeout=max(0.2, timeout_ms / 1000.0))
     except concurrent.futures.TimeoutError:
@@ -1074,6 +1167,7 @@ def retrieve(
     # cache row is what gets excluded, so a correction can never be hidden by
     # an old embedding row. Orphans are logged, not injected.
     rag_by_name: dict[str, list[dict[str, Any]]] = {}
+    stale_basenames: set[str] = set()
     for row in rag_rows.values():
         src = str(row.get("source") or "")
         if src.startswith("vault:"):
@@ -1094,6 +1188,7 @@ def retrieve(
             # exclude the stale cache row(s), never the other way around.
             note.rag_stale = True
             note.index_mode = "disk_fresh_rag_stale"
+            stale_basenames.add(os.path.basename(note.path))
             for row in stale_rows:
                 exclusions.append(
                     {
@@ -1130,7 +1225,7 @@ def retrieve(
                 return True
         return False
 
-    docs = [d for d in docs if not excluded_by_glob(d.path)]
+    docs = [d for d in docs if d.kind == "transcript" or not excluded_by_glob(d.path)]
 
     lex = LexIndex(docs)
 
@@ -1311,6 +1406,64 @@ def retrieve(
         final.append(d)
     selected = final[: max(1, int(limit))]
 
+    # Optional dense fusion: embed the query on Megamind and add semantically
+    # related vault rows that keyword search missed. Lexical results stay first;
+    # dense rows only fill the slots the lexical pass did not use.
+    dense_results: list[dict[str, Any]] = []
+    dense_reason = ""
+    dense_engine = ""
+    if semantic:
+        semantic_cfg = (getattr(cfg, "pre_llm", {}) or {}).get("semantic_fallback") or {}
+        semantic_settings = {
+            "min_lexical_score": float(semantic_cfg.get("min_lexical_score", 0.26)),
+            "min_semantic_score": float(semantic_cfg.get("min_semantic_score", 0.40)),
+            "max_results": max(1, int(semantic_cfg.get("max_results", 3))),
+            "timeout_ms": max(500, int(semantic_cfg.get("timeout_ms", 2500))),
+            "max_memory_mb": max(128, int(semantic_cfg.get("max_memory_mb", 1536))),
+            "max_memory_pct": max(1.0, float(semantic_cfg.get("max_memory_pct", 85.0))),
+            "max_query_chars": max(1, int(semantic_cfg.get("max_query_chars", 1000))),
+            "max_threads": max(1, int(semantic_cfg.get("max_threads", 2))),
+            "max_loadavg": max(0.1, float(semantic_cfg.get("max_loadavg", 1.5))),
+        }
+        cfg._semantic_settings = semantic_settings
+        slots = max(0, int(limit) - len(selected))
+        if slots > 0:
+            dense, dense_reason, dense_engine = _semantic_search_bounded(
+                cfg,
+                query,
+                limit=slots,
+                min_semantic_score=semantic_settings["min_semantic_score"],
+                timeout_ms=semantic_settings["timeout_ms"],
+                max_results=semantic_settings["max_results"],
+            )
+            selected_hashes = {d.content_hash for d in selected}
+            selected_sources = {d.source for d in selected}
+            selected_basenames = {os.path.basename(d.path) for d in selected if d.path}
+            vault_basenames = {os.path.basename(n.path) for n in vault}
+            seen_hashes: set[str] = set()
+            for item in dense:
+                source = str(item.get("source") or "")
+                rel = source[len("vault:") :] if source.startswith("vault:") else source
+                basename = os.path.basename(rel)
+                # Never inject a stale cache row while the disk note is newer.
+                if basename in stale_basenames:
+                    continue
+                # Explicit opt-in for orphan cache rows; otherwise only notes
+                # that exist in the eligible vault set may be returned.
+                if not include_rag_orphans and basename not in vault_basenames:
+                    continue
+                content_hash = str(item.get("content_hash") or "")
+                if content_hash and content_hash in selected_hashes:
+                    continue
+                if source in selected_sources or basename in selected_basenames:
+                    continue
+                if content_hash and content_hash in seen_hashes:
+                    continue
+                seen_hashes.add(content_hash)
+                dense_results.append(item)
+                if len(dense_results) >= slots:
+                    break
+
     # Bounded exclusion report: anything near-miss or dropped by the limit.
     for d in sorted(docs, key=lambda d: d.score, reverse=True):
         if len(exclusions) >= max_exclusions:
@@ -1345,11 +1498,36 @@ def retrieve(
         }
         for d in selected
     ]
+    for item in dense_results:
+        results.append(
+            {
+                "source": item.get("source", ""),
+                "id": item.get("id", ""),
+                "path": item.get("path", ""),
+                "title": item.get("title", ""),
+                "type": item.get("type", "memory"),
+                "status": item.get("status", "active"),
+                "trust": item.get("trust", "active"),
+                "score": float(item.get("score", 0.0)),
+                "method": "semantic_vector",
+                "updated_at": item.get("updated_at", ""),
+                "content_hash": item.get("content_hash", ""),
+                "snippet": item.get("snippet", "")[:1200],
+                "body": item.get("body", ""),
+                "components": {"semantic": float(item.get("score", 0.0))},
+                "project": item.get("project", ""),
+                "native_entry": "",
+                "rag_stale": False,
+                "index_mode": "semantic_fallback",
+                "aliases": [],
+                "sources": [item.get("source", "")],
+            }
+        )
 
-    semantic_used = bool(semantic and vector)
+    semantic_used = bool(semantic and dense_results)
     fallback_reason = ""
-    if semantic and not vector:
-        fallback_reason = "semantic_unavailable_keyword_only"
+    if semantic and not dense_results:
+        fallback_reason = dense_reason or "semantic_no_results"
 
     duration_ms = int((time.monotonic() - started) * 1000)
     return {
@@ -1363,11 +1541,13 @@ def retrieve(
         "limit": len(results),
         "limit_requested": int(limit),
         "semantic": semantic_used,
+        "semantic_engine": dense_engine,
         "fallback_reason": fallback_reason,
         "counts": {
             "native": len(native),
             "vault": len(vault),
             "projects": len(projects),
             "rag_rows": len(rag_rows),
+            "semantic": len(dense_results),
         },
     }

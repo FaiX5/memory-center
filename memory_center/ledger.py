@@ -242,7 +242,17 @@ class Ledger:
         migrations for the same file, never a new database.
         """
         additions = {
+            "jobs": {
+                "profile": "TEXT NOT NULL DEFAULT 'default'",
+            },
+            "extraction_jobs": {
+                "profile": "TEXT NOT NULL DEFAULT 'default'",
+            },
+            "extraction_results": {
+                "profile": "TEXT NOT NULL DEFAULT 'default'",
+            },
             "archive_jobs": {
+                "profile": "TEXT NOT NULL DEFAULT 'default'",
                 "lease_expires_at": "REAL",
                 "lease_token": "TEXT",
                 "last_attempt_at": "REAL",
@@ -401,12 +411,13 @@ class Ledger:
         processed: int = 0,
         failed: int = 0,
         error: str = "",
+        profile: str = "default",
     ) -> int:
         conn = self.connect()
         cur = conn.execute(
-            "INSERT INTO jobs(name, status, total, processed, failed, started_at, finished_at, error)"
-            " VALUES(?,?,?,?,?,?,?,?)",
-            (name, status, int(total), int(processed), int(failed), time.time(),
+            "INSERT INTO jobs(name, profile, status, total, processed, failed, started_at, finished_at, error)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (name, profile, status, int(total), int(processed), int(failed), time.time(),
              time.time() if status != "running" else None, error),
         )
         conn.commit()
@@ -415,7 +426,7 @@ class Ledger:
     def update_job(self, job_id: int, **fields: Any) -> None:
         if not fields:
             return
-        allowed = {"status", "total", "processed", "failed", "finished_at", "error"}
+        allowed = {"status", "total", "processed", "failed", "finished_at", "error", "profile"}
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"job fields not updatable: {sorted(unknown)}")
@@ -444,15 +455,16 @@ class Ledger:
         user_message: str,
         message_ts: float | None = None,
         source: str = "",
+        profile: str = "default",
     ) -> dict[str, Any]:
         conn = self.connect()
         now = time.time()
         cur = conn.execute(
-            "INSERT INTO extraction_jobs(message_id, session_id, content_hash, dedupe_key, status,"
+            "INSERT INTO extraction_jobs(message_id, session_id, content_hash, dedupe_key, status, profile,"
             " attempts, run_after, updated_at, user_message, message_ts, source)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(dedupe_key) DO NOTHING",
-            (int(message_id), session_id, content_hash, dedupe_key, "pending", 0, now, now, user_message, message_ts, source),
+            (int(message_id), session_id, content_hash, dedupe_key, "pending", profile, 0, now, now, user_message, message_ts, source),
         )
         conn.commit()
         if cur.rowcount == 0:
@@ -461,14 +473,23 @@ class Ledger:
         row = conn.execute("SELECT * FROM extraction_jobs WHERE id=?", (int(cur.lastrowid),)).fetchone()
         return {"ok": True, "deduplicated": False, "job": dict(row) if row else None}
 
-    def next_extraction_job(self, worker: str, now: float | None = None, limit: int = 1) -> dict[str, Any] | None:
+    def next_extraction_job(
+        self,
+        worker: str,
+        now: float | None = None,
+        limit: int = 1,
+        profile: str | None = None,
+    ) -> dict[str, Any] | None:
         conn = self.connect()
         now = time.time() if now is None else float(now)
-        row = conn.execute(
-            "SELECT * FROM extraction_jobs WHERE status='pending' AND run_after<=? "
-            "ORDER BY run_after, id LIMIT ?",
-            (now, int(limit)),
-        ).fetchone()
+        sql = "SELECT * FROM extraction_jobs WHERE status='pending' AND run_after<=?"
+        params: list[Any] = [now]
+        if profile is not None:
+            sql += " AND profile=?"
+            params.append(profile)
+        sql += " ORDER BY run_after, id LIMIT ?"
+        params.append(int(limit))
+        row = conn.execute(sql, params).fetchone()
         if row is None:
             return None
         job_id = int(row["id"])
@@ -553,6 +574,10 @@ class Ledger:
                     time.time(),
                 ),
             )
+        conn.execute(
+            "UPDATE extraction_results SET profile=(SELECT profile FROM extraction_jobs WHERE id=?) WHERE job_id=?",
+            (int(job_id), int(job_id)),
+        )
         conn.commit()
 
     def extraction_checkpoint(self, session_id: str) -> dict[str, Any] | None:
@@ -597,35 +622,67 @@ class Ledger:
         content_hash: str = "",
         message_count: int = 0,
         last_message_id: int = 0,
+        profile: str = "default",
     ) -> dict[str, Any]:
         """Insert or refresh a per-session archive job without resetting a lease.
 
         A job that is currently running is left alone: the worker will see the
         newer message_count/last_message_id on its next pass.  Finished or
         queued jobs are rescheduled immediately, so duplicate calls do not
-        queue duplicates.
+        queue duplicates.  The profile is recorded for per-profile queues;
+        re-enqueueing an existing session never rewrites its historical profile.
         """
         conn = self.connect()
         now = time.time()
         conn.execute(
-            "INSERT INTO archive_jobs(session_id, status, attempts, run_after, updated_at, content_hash,"
-            " message_count, last_message_id) VALUES(?,'pending',0,0,?,?,?,?)"
+            "INSERT INTO archive_jobs(session_id, profile, status, attempts, run_after, updated_at, content_hash,"
+            " message_count, last_message_id) VALUES(?,?,'pending',0,0,?,?,?,?)"
             " ON CONFLICT(session_id) DO UPDATE SET"
             " status=CASE WHEN archive_jobs.status='running' THEN 'running' ELSE 'pending' END,"
             " run_after=CASE WHEN archive_jobs.status='running' THEN archive_jobs.run_after ELSE 0 END,"
             " content_hash=COALESCE(NULLIF(excluded.content_hash,''), archive_jobs.content_hash),"
             " message_count=excluded.message_count, last_message_id=excluded.last_message_id,"
             " updated_at=excluded.updated_at",
-            (session_id, now, content_hash, int(message_count), int(last_message_id)),
+            (session_id, profile, now, content_hash, int(message_count), int(last_message_id)),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM archive_jobs WHERE session_id=?", (session_id,)).fetchone()
         return {"ok": True, "job": dict(row) if row else None}
 
+    def retry_failed_extraction_jobs(
+        self,
+        *,
+        max_attempts: int = 3,
+        profile: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Requeue eligible failed extraction jobs for a retry.
+
+        Only rows in ``failed`` with ``attempts < max_attempts`` are requeued,
+        immediately and with no backoff, so the extract job can recover from a
+        transient failure (or a patched merge.py) without waiting for a cron.
+        Running jobs, queued jobs and exhausted jobs are never touched; this is
+        a retry of eligible work, not a reset of failed work.
+        """
+        conn = self.connect()
+        now = time.time() if now is None else float(now)
+        sql = (
+            "UPDATE extraction_jobs SET status='pending', run_after=?, updated_at=?"
+            " WHERE status='failed' AND attempts < ? AND (run_after IS NULL OR run_after<=?)"
+        )
+        params: list[Any] = [now, now, int(max_attempts), now]
+        if profile is not None:
+            sql += " AND profile=?"
+            params.append(profile)
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return int(cur.rowcount)
+
     def reclaim_stale_archive_jobs(
         self,
         now: float | None = None,
         _lease_seconds: float = 180.0,
+        profile: str | None = None,
     ) -> int:
         """Return orphaned running leases to the pending queue.
 
@@ -638,12 +695,16 @@ class Ledger:
         conn = self.connect()
         now = time.time() if now is None else float(now)
         cutoff = now
-        cur = conn.execute(
+        sql = (
             "UPDATE archive_jobs SET status='pending', run_after=?, worker=NULL, lease_token=NULL,"
             " lease_expires_at=NULL, last_error='lease expired', updated_at=?"
-            " WHERE status='running' AND (lease_expires_at IS NULL OR lease_expires_at < ?)",
-            (now, now, cutoff),
+            " WHERE status='running' AND (lease_expires_at IS NULL OR lease_expires_at < ?)"
         )
+        params: list[Any] = [now, now, cutoff]
+        if profile is not None:
+            sql += " AND profile=?"
+            params.append(profile)
+        cur = conn.execute(sql, params)
         conn.commit()
         return int(cur.rowcount)
 
@@ -653,6 +714,7 @@ class Ledger:
         now: float | None = None,
         limit: int = 1,
         lease_seconds: float = 180.0,
+        profile: str | None = None,
     ) -> dict[str, Any] | None:
         """Claim one pending job with a fresh lease token.
 
@@ -663,12 +725,15 @@ class Ledger:
         conn = self.connect()
         now = time.time() if now is None else float(now)
         lease_seconds = max(1.0, float(lease_seconds))
-        self.reclaim_stale_archive_jobs(now, lease_seconds)
-        row = conn.execute(
-            "SELECT * FROM archive_jobs WHERE status='pending' AND run_after<=? "
-            "ORDER BY run_after, id LIMIT ?",
-            (now, int(limit)),
-        ).fetchone()
+        self.reclaim_stale_archive_jobs(now, lease_seconds, profile=profile)
+        sql = "SELECT * FROM archive_jobs WHERE status='pending' AND run_after<=?"
+        params: list[Any] = [now]
+        if profile is not None:
+            sql += " AND profile=?"
+            params.append(profile)
+        sql += " ORDER BY run_after, id LIMIT ?"
+        params.append(int(limit))
+        row = conn.execute(sql, params).fetchone()
         if row is None:
             return None
         job_id = int(row["id"])
@@ -784,13 +849,15 @@ class Ledger:
         last_error: str | None = None,
         index_path: str | None = None,
         index_hash: str | None = None,
+        profile: str | None = None,
     ) -> None:
         conn = self.connect()
         conn.execute(
-            "INSERT INTO archive_index(session_id, path, content_hash, message_count, last_message_id,"
+            "INSERT INTO archive_index(session_id, profile, path, content_hash, message_count, last_message_id,"
             " updated_at, summary_path, summary_hash, index_status, index_attempts, indexed_at, last_error,"
-            " index_path, index_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " index_path, index_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(session_id) DO UPDATE SET"
+            " profile=COALESCE(NULLIF(excluded.profile,''), archive_index.profile),"
             " path=excluded.path, content_hash=excluded.content_hash,"
             " message_count=excluded.message_count, last_message_id=excluded.last_message_id,"
             " updated_at=excluded.updated_at,"
@@ -816,6 +883,7 @@ class Ledger:
                 last_error or "",
                 index_path or "",
                 index_hash or "",
+                profile or "default",
             ),
         )
         conn.commit()

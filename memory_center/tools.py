@@ -275,9 +275,56 @@ def _index_after_write(cfg: Config, path: str, *, reason: str) -> dict[str, Any]
             if isinstance(reason_value, (list, tuple)):
                 reason_value = "; ".join(str(r) for r in reason_value)
             out["reason"] = str(reason_value or reason)
+        out["semantic"] = _sync_semantic_index(cfg, reason)
         return out
     except Exception as exc:  # noqa: BLE001 - indexing must not fail the memory write
         return {"status": "error", "ref": rel, "reason": reason, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _sync_semantic_index(cfg: Config, reason: str) -> dict[str, Any]:
+    """Rebuild/refresh the separate 768-d index after a memory write.
+
+    Reconciliation is incremental: rows already present with the same source
+    hash are skipped, so the normal cost is embedding only new/changed parents.
+    Failures never fail the memory write itself.
+    """
+    if not cfg.enabled:
+        return {"status": "disabled", "reason": "memory_center disabled"}
+    try:
+        pre = getattr(cfg, "pre_llm", {}) or {}
+        semantic = pre.get("semantic_fallback") or {}
+        if not semantic.get("enabled", True):
+            return {"status": "disabled", "reason": "semantic_fallback disabled"}
+        from .semantic_index import DEFAULT_MODEL, SemanticIndex
+
+        path = str(semantic.get("index_path") or "").strip()
+        if not path:
+            return {"status": "disabled", "reason": "semantic index path not configured"}
+        index = SemanticIndex(
+            path,
+            dimensions=int(semantic.get("index_dimensions") or 768),
+            model=str(semantic.get("index_model") or DEFAULT_MODEL),
+            base_url=str(semantic.get("embedder_url") or ""),
+            timeout=60.0,
+            batch_size=4,
+            max_batch_tokens=2500,
+            retries=2,
+            max_chunk_tokens=800,
+        )
+        try:
+            stats = index.reconcile(cfg.local_rag_db, batch_size=50)
+        finally:
+            index.close()
+        return {
+            "status": "ok" if stats.get("ok") else "partial",
+            "reason": reason,
+            "stats": {
+                k: stats.get(k)
+                for k in ("done", "total", "skipped", "embedded", "failed", "elapsed_seconds")
+            },
+        }
+    except Exception as exc:  # noqa: BLE001 - indexing must not fail the write
+        return {"status": "error", "reason": reason, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _base_meta(

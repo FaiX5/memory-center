@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import profiles
 from .config import Config, load_config
 from .ledger import Ledger
 from .redaction import scrub
@@ -80,7 +81,12 @@ def _expand_path(value: str | None, cfg: Config) -> Path:
 
 
 def _state_db_path(cfg: Config, configured: str | None = None) -> Path:
-    return _expand_path(configured or cfg.session_archive.get("state_db") or cfg.state_db, cfg)
+    return Path(
+        profiles.resolve_state_db(
+            cfg.profile,
+            cfg.state_db or cfg.session_archive.get("state_db") or configured,
+        )
+    )
 
 
 def _vault_root(cfg: Config) -> Path:
@@ -490,6 +496,7 @@ def archive_session(
         last_message_id=max((m["message_id"] for m in messages), default=0),
         summary_path=str(summary_path),
         summary_hash=hashlib.sha256(summary_text.encode("utf-8")).hexdigest(),
+        profile=str(getattr(cfg, "profile", "") or "default"),
         index_status="not_indexed",
         index_attempts=0,
     )
@@ -525,6 +532,7 @@ def archive_session(
         last_message_id=max((m["message_id"] for m in messages), default=0),
         summary_path=str(summary_path),
         summary_hash=hashlib.sha256(summary_text.encode("utf-8")).hexdigest(),
+        profile=str(getattr(cfg, "profile", "") or "default"),
         index_status="not_indexed",
         index_attempts=0,
         index_path=str(card_path),
@@ -666,11 +674,42 @@ def scan_state_archives(
                 index_path = str((index or {}).get("path") or "")
                 if index is not None and int(index.get("last_message_id") or 0) >= last_id and index_path and Path(index_path).exists():
                     continue
+                # Skip sessions that are still active: either recently touched
+                # (when the idle window is configured) or already leased to a
+                # running archive worker.  Archiving an active session would
+                # snapshot a moving transcript and can race live writes.
+                idle_seconds = float((cfg.session_archive.get("worker") or {}).get("idle_after_seconds", 0) or 0)
+                active = False
+                if idle_seconds > 0:
+                    try:
+                        last_row = conn.execute(
+                            "SELECT MAX(COALESCE(last_activity_at, started_at, updated_at, created_at)) AS last"
+                            " FROM sessions WHERE id=?",
+                            (sid,),
+                        ).fetchone()
+                        last_ts = float(last_row["last"] or 0) if last_row and last_row["last"] else 0.0
+                        if last_ts and (time.time() - last_ts) < idle_seconds:
+                            active = True
+                    except Exception:  # noqa: BLE001 - metadata read failure is not fatal
+                        pass
+                if not active:
+                    try:
+                        leased = ledger.connect().execute(
+                            "SELECT 1 FROM archive_jobs WHERE session_id=? AND status='running'"
+                            " AND (lease_expires_at IS NULL OR lease_expires_at>?) LIMIT 1",
+                            (sid, time.time()),
+                        ).fetchone()
+                        active = leased is not None
+                    except Exception:  # noqa: BLE001 - treat lease lookup failure as inactive
+                        active = False
+                if active:
+                    continue
                 ledger.enqueue_archive(
                     sid,
                     content_hash="",
                     message_count=int(row["message_count"] or 0),
                     last_message_id=last_id,
+                    profile=str(getattr(cfg, "profile", "") or "default"),
                 )
                 enqueued.append(sid)
             offset += len(page)
@@ -768,6 +807,7 @@ class ArchiveWorker:
                 now=float(self.clock()),
                 limit=1,
                 lease_seconds=float(self.cfg.session_archive.get("worker", {}).get("lease_seconds", 180)),
+                profile=str(getattr(self.cfg, "profile", "") or "default"),
             )
             if job is None:
                 break

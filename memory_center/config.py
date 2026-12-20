@@ -12,6 +12,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import profiles
+
 # Central path resolution. Paths may be set with "~", absolute paths, or the
 # "@hermes@" token (expanded against HERMES_HOME). Environment variables win
 # over config.yaml and are documented per key:
@@ -77,6 +79,22 @@ DEFAULTS: dict[str, Any] = {
         "include_notebook": False,
         "use_embeddings": False,
         "native_sync_budget_s": 1.0,
+        "semantic_fallback": {
+            "enabled": False,
+            "embedder_url": "",
+            "dimensions": 384,
+            "document_prefix": "",
+            "query_prefix": "",
+            "min_lexical_score": 0.26,
+            "min_semantic_score": 0.40,
+            "max_results": 3,
+            "timeout_ms": 2500,
+            "max_memory_mb": 1536,
+            "max_memory_pct": 85.0,
+            "max_query_chars": 1000,
+            "max_threads": 2,
+            "max_loadavg": 1.5,
+        },
         "exclude_globs": [
             "**/Sessions/**",
             "**/_backup_stubs/**",
@@ -111,6 +129,10 @@ DEFAULTS: dict[str, Any] = {
         "allow_proposed": False,
         "max_file_mb": 5,
         "dimensions": 512,
+        "embedding_backend": "litert",
+        "embedder_url": "",
+        "document_prefix": "",
+        "query_prefix": "",
         "exclude_globs": [
             "**/Sessions/**",
             "**/_backup_stubs/**",
@@ -255,7 +277,7 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
-def load_config(config: dict | None = None) -> "Config":
+def load_config(config: dict | None = None, profile: str | None = None) -> "Config":
     """Merge operator settings over defaults.
 
     ``config`` is the plugins.entries.memory_center block from config.yaml when
@@ -265,7 +287,15 @@ def load_config(config: dict | None = None) -> "Config":
     work unchanged.  Missing sections are tolerated.  Path overrides also come
     from environment variables (see _ENV_PATH_OVERRIDES); no secret values are
     read.
+
+    When ``config`` is omitted the active Hermes profile's
+    ``plugins.entries.memory_center`` block is loaded, so a profile never runs
+    the default profile's settings.  ``profile`` defaults to
+    ``profiles.current_profile()``.
     """
+    profile = (profile or profiles.current_profile()).strip() or profiles.DEFAULT_PROFILE
+    if config is None:
+        config = profiles.profile_config_block(profile)
     if isinstance(config, dict) and isinstance(config.get("settings"), dict):
         # Hermes passes the plugins.entries.memory_center block, whose operator
         # settings live under "settings".  Flatten that block so the nested
@@ -281,7 +311,11 @@ def load_config(config: dict | None = None) -> "Config":
     manifest = os.environ.get("MEMORY_CENTER_INDEX_MANIFEST")
     if manifest:
         raw["indexer"] = _deep_merge(raw.get("indexer") or {}, {"manifest_path": manifest})
-    return Config.from_mapping(raw)
+    cfg = Config.from_mapping(raw)
+    cfg.profile = profile
+    cfg.profile_root = str(profiles.profile_root(profile))
+    cfg.profile_config = str(profiles.profile_config_path(profile))
+    return cfg
 
 
 @dataclass
@@ -295,6 +329,9 @@ class Config:
     namespace: str = DEFAULTS["namespace"]
     projects_db: str = DEFAULTS["projects_db"]
     state_db: str = ""
+    profile: str = profiles.DEFAULT_PROFILE
+    profile_root: str = ""
+    profile_config: str = ""
     performance: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["performance"]))
     pre_llm: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["pre_llm"]))
     write: dict = field(default_factory=lambda: copy.deepcopy(DEFAULTS["write"]))
@@ -313,6 +350,9 @@ class Config:
         self.local_rag_db = _expand_path(self.local_rag_db)
         self.projects_db = _expand_path(self.projects_db)
         self.native_memory_dir = _expand_path(self.native_memory_dir)
+        self.profile = (self.profile or profiles.DEFAULT_PROFILE).strip() or profiles.DEFAULT_PROFILE
+        self.profile_root = _expand_path(self.profile_root) if self.profile_root else ""
+        self.profile_config = _expand_path(self.profile_config) if self.profile_config else ""
         if self.state_db:
             self.state_db = _expand_path(self.state_db)
         self.indexer = copy.deepcopy(self.indexer)
@@ -331,6 +371,22 @@ class Config:
             self.secret_vault["grants_path"] = _expand_path(self.secret_vault["grants_path"])
         self.history_search = copy.deepcopy(self.history_search)
 
+    def state_db_path(self) -> str:
+        """Resolved state.db for this config's profile.
+
+        The default placeholder resolves to a profile-local ``state.db`` when
+        the profile has one, so a profile never silently reads the default
+        profile's history.
+        """
+        return profiles.resolve_state_db(
+            self.profile or profiles.DEFAULT_PROFILE,
+            self.state_db,
+        )
+
+    @property
+    def ledger_path_resolved(self) -> str:
+        return profiles.resolve_ledger_path(self.profile, self.ledger_path)
+
     @classmethod
     def from_mapping(cls, raw: dict) -> "Config":
         pre = raw.get("pre_llm") or {}
@@ -345,6 +401,9 @@ class Config:
             namespace=str(raw.get("namespace", DEFAULTS["namespace"])),
             projects_db=str(raw.get("projects_db", DEFAULTS["projects_db"])),
             state_db=str(raw.get("state_db", DEFAULTS["state_db"])),
+            profile=str(raw.get("profile") or profiles.current_profile()),
+            profile_root=str(raw.get("profile_root") or ""),
+            profile_config=str(raw.get("profile_config") or ""),
             performance=copy.deepcopy(_deep_merge(DEFAULTS["performance"], raw.get("performance") or {})),
             pre_llm=copy.deepcopy(_deep_merge(DEFAULTS["pre_llm"], raw.get("pre_llm") or {})),
             write=copy.deepcopy(_deep_merge(DEFAULTS["write"], raw.get("write") or {})),

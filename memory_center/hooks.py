@@ -261,8 +261,9 @@ def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
     result: dict[str, Any] | None = None
     retriever_error = ""
     if _retriever is not None:
+        semantic = bool((getattr(cfg, "pre_llm", {}) or {}).get("use_embeddings", False))
         try:
-            result = _retriever.retrieve(cfg, message, limit=limit)
+            result = _retriever.retrieve(cfg, message, limit=limit, semantic=semantic)
         except Exception as exc:
             retriever_error = str(exc)
             log.warning("unified retriever failed, using legacy lexical: %s", exc)

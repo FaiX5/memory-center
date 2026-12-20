@@ -392,7 +392,7 @@ def quarantined(limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
 def search(
     q: str = Query("", min_length=1),
     limit: int = Query(10, ge=1, le=50),
-    include_archives: bool = Query(False),
+    include_archives: bool = Query(True),
     include_proposed: bool = Query(False),
 ) -> dict[str, Any]:
     if not q.strip():
