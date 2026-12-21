@@ -363,14 +363,12 @@
     const [q, setQ] = useState("");
     const [submitted, setSubmitted] = useState("");
     const [transcripts, setTranscripts] = useState(true);
-    const recent = useJson(API + "/history?limit=50");
     const url = submitted
       ? API + "/history/search?q=" + encodeURIComponent(submitted) + "&limit=20&include_transcripts=" + (transcripts ? "true" : "false")
       : null;
     const search = useJson(url);
     const run = function () { if (q.trim()) setSubmitted(q.trim()); };
     const result = search.data && search.data.result ? search.data.result : null;
-    const sessions = (recent.data && recent.data.sessions) || [];
     return h("div", null,
       h(Card, { className: "mc-card" },
         h(CardHeader, null, h(CardTitle, null, "Conversation search")),
@@ -390,35 +388,10 @@
             " Include transcript files"
           ),
           h("p", { className: "mc-muted" },
-            "Read-only lexical search. SQLite is the full conversation archive; transcripts are the historical layer. Recent sessions come from /history."
+            "Read-only lexical search. SQLite is the full conversation archive; transcripts are the historical layer."
           )
         )
       ),
-      recent.loading ? h(Loading) : null,
-      recent.error ? h(Failure, { error: recent.error }) : null,
-      sessions.length
-        ? h(Card, { className: "mc-card" },
-            h(CardHeader, null, h(CardTitle, null, "Recent sessions (" + sessions.length + ")")),
-            h(CardContent, null,
-              h("table", { className: "mc-table" },
-                h("thead", null, h("tr", null,
-                  h("th", null, "Session"), h("th", null, "Source"), h("th", null, "Title"),
-                  h("th", null, "Messages"), h("th", null, "Last activity"), h("th", null, "State")
-                )),
-                h("tbody", null, sessions.slice(0, 50).map(function (s) {
-                  return h("tr", { key: s.id },
-                    h("td", { className: "mc-mono" }, s.id),
-                    h("td", null, s.source),
-                    h("td", null, s.title || ""),
-                    h("td", null, String(s.message_count || 0)),
-                    h("td", { className: "mc-mono" }, when(s.last_activity_at || s.started_at)),
-                    h("td", null, s.archived ? "archived" : "active")
-                  );
-                }))
-              )
-            )
-          )
-        : recent.data ? h(Notice, null, "No recent sessions found.") : null,
       search.loading ? h(Loading) : null,
       search.error ? h(Failure, { error: search.error }) : null,
       result

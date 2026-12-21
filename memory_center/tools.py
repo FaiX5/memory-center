@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -28,6 +29,7 @@ from .types import Note, SearchHit, SearchResult
 MAX_BODY_CHARS = 20000
 MAX_SNIPPET_CHARS = 400
 FTS_MAX_TERMS = 16
+log = logging.getLogger("memory_center.tools")
 _CONTENT_TYPE_RE = re.compile(
     r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+/[!#$%&'*+\-.^_`|~0-9A-Za-z+]+"
     r"(?:[ \t]*;[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^;\r\n]*)*"
@@ -273,9 +275,56 @@ def _index_after_write(cfg: Config, path: str, *, reason: str) -> dict[str, Any]
             if isinstance(reason_value, (list, tuple)):
                 reason_value = "; ".join(str(r) for r in reason_value)
             out["reason"] = str(reason_value or reason)
+        out["semantic"] = _sync_semantic_index(cfg, reason)
         return out
     except Exception as exc:  # noqa: BLE001 - indexing must not fail the memory write
         return {"status": "error", "ref": rel, "reason": reason, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _sync_semantic_index(cfg: Config, reason: str) -> dict[str, Any]:
+    """Rebuild/refresh the separate 768-d index after a memory write.
+
+    Reconciliation is incremental: rows already present with the same source
+    hash are skipped, so the normal cost is embedding only new/changed parents.
+    Failures never fail the memory write itself.
+    """
+    if not cfg.enabled:
+        return {"status": "disabled", "reason": "memory_center disabled"}
+    try:
+        pre = getattr(cfg, "pre_llm", {}) or {}
+        semantic = pre.get("semantic_fallback") or {}
+        if not semantic.get("enabled", True):
+            return {"status": "disabled", "reason": "semantic_fallback disabled"}
+        from .semantic_index import DEFAULT_MODEL, SemanticIndex
+
+        path = str(semantic.get("index_path") or "").strip()
+        if not path:
+            return {"status": "disabled", "reason": "semantic index path not configured"}
+        index = SemanticIndex(
+            path,
+            dimensions=int(semantic.get("index_dimensions") or 768),
+            model=str(semantic.get("index_model") or DEFAULT_MODEL),
+            base_url=str(semantic.get("embedder_url") or ""),
+            timeout=60.0,
+            batch_size=4,
+            max_batch_tokens=2500,
+            retries=2,
+            max_chunk_tokens=800,
+        )
+        try:
+            stats = index.reconcile(cfg.local_rag_db, batch_size=50)
+        finally:
+            index.close()
+        return {
+            "status": "ok" if stats.get("ok") else "partial",
+            "reason": reason,
+            "stats": {
+                k: stats.get(k)
+                for k in ("done", "total", "skipped", "embedded", "failed", "elapsed_seconds")
+            },
+        }
+    except Exception as exc:  # noqa: BLE001 - indexing must not fail the write
+        return {"status": "error", "reason": reason, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _base_meta(
@@ -1255,6 +1304,23 @@ def _as_tool_result(handler: Callable[..., Any]) -> Callable[..., str]:
 
 
 def _register(ctx, name: str, description: str, handler, properties: dict[str, Any], required: list[str]) -> None:
+    # The remote transport is opt-in. Never fall back to a local write on failure.
+    from . import remote_client
+    if not name.startswith('secret_'):
+        original = handler
+
+        def _remote_wrapper(original_handler, tool_name):
+            def run(*args, **kwargs):
+                if not remote_client.enabled():
+                    return original_handler(*args, **kwargs)
+                bound = inspect.signature(original_handler).bind(*args, **kwargs)
+                bound.apply_defaults()
+                return remote_client.tool(tool_name, dict(bound.arguments))
+
+            run.__signature__ = inspect.signature(original_handler)
+            return run
+
+        handler = _remote_wrapper(original, name)
     ctx.register_tool(
         name=name,
         toolset="memory_center",
@@ -1295,6 +1361,12 @@ def memory_write_handler(
     memory_id: str = "",
     merge: bool = False,
 ) -> dict[str, Any]:
+    cfg = _cfg()
+    if _body_has_secret(cfg, title) or _body_has_secret(cfg, body):
+        return {
+            "ok": False,
+            "error": "refusing to store a credential in memory; use the encrypted Secret Vault handle instead",
+        }
     return memory_write_tool(
         _cfg(),
         memory_type=memory_type,
@@ -1320,6 +1392,12 @@ def memory_update_handler(
     reason: str = "correction",
     merge: bool = False,
 ) -> dict[str, Any]:
+    cfg = _cfg()
+    if _body_has_secret(cfg, title) or _body_has_secret(cfg, body):
+        return {
+            "ok": False,
+            "error": "refusing to store a credential in memory; use the encrypted Secret Vault handle instead",
+        }
     return memory_update_tool(
         _cfg(),
         memory_id=memory_id,
@@ -1343,6 +1421,12 @@ def memory_propose_handler(
     project: str = "",
     memory_id: str = "",
 ) -> dict[str, Any]:
+    cfg = _cfg()
+    if _body_has_secret(cfg, title) or _body_has_secret(cfg, body):
+        return {
+            "ok": False,
+            "error": "refusing to store a credential in memory; use the encrypted Secret Vault handle instead",
+        }
     return memory_propose_tool(
         _cfg(),
         memory_type=memory_type,
@@ -1377,6 +1461,18 @@ def _secret_cfg(cfg: Config | None = None) -> Config:
     return cfg
 
 
+def _body_has_secret(cfg: Config | None, text: str | None) -> bool:
+    """True when *text* contains a stored credential value (fail closed)."""
+    if not text:
+        return False
+    try:
+        entries = secret_vault.all_values(cfg or _cfg())
+    except Exception:
+        log.warning("memory write blocked: cannot read the secret vault to verify the body")
+        return True
+    return any(value and value in text for _, value in entries)
+
+
 def secret_list_handler(cfg: Config | None = None) -> dict[str, Any]:
     """Return secret metadata only.  Values and plaintext are never returned."""
     cfg = cfg or _cfg()
@@ -1398,6 +1494,7 @@ def secret_list_handler(cfg: Config | None = None) -> dict[str, Any]:
                 "kind": item.kind,
                 "label": item.label,
                 "username": getattr(item, "username", ""),
+                "status": getattr(item, "status", "active"),
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
                 "last_used_at": item.last_used_at,
@@ -1436,6 +1533,13 @@ def secret_use_handler(
         grant = secret_auth.get_grant(cfg, grant_id)
         if grant is None:
             return {"ok": False, "error": "unknown grant"}
+        # Pending entries are stored but not usable; usage stays separately authorized.
+        try:
+            meta = next((m for m in secret_vault.list_meta(cfg) if m.handle == grant.handle), None)
+        except Exception:
+            return {"ok": False, "error": "vault unavailable"}
+        if meta is None or getattr(meta, "status", "active") != "active":
+            return {"ok": False, "error": "secret is pending confirmation; confirm its service before use"}
         # Authorize and consume atomically before making the request.
         consumed = secret_auth.consume_and_check(
             cfg,

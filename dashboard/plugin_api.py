@@ -14,12 +14,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from urllib.error import HTTPError, URLError
 
 _PLUGIN_PARENT = str(Path(__file__).resolve().parents[1])
 if _PLUGIN_PARENT not in sys.path:
     sys.path.insert(0, _PLUGIN_PARENT)
 
+from memory_center import remote_client  # noqa: E402
 from memory_center import projects as pt  # noqa: E402
 from memory_center import retriever  # noqa: E402
 from memory_center import tools  # noqa: E402
@@ -27,7 +31,23 @@ from memory_center import vault  # noqa: E402
 from memory_center.config import Config, load_config  # noqa: E402
 from memory_center.redaction import scrub  # noqa: E402
 
-router = APIRouter()
+class RemoteDashboardRoute(APIRoute):
+    def get_route_handler(self):
+        local_handler = super().get_route_handler()
+        path = self.path.lstrip('/')
+
+        async def handle(request: Request):
+            if not remote_client.enabled():
+                return await local_handler(request)
+            try:
+                return JSONResponse(remote_client.dashboard(path, request.url.query))
+            except (HTTPError, URLError, ValueError, OSError) as exc:
+                return JSONResponse({'ok': False, 'error': f'remote Memory Center unavailable: {exc}'}, status_code=502)
+
+        return handle
+
+
+router = APIRouter(route_class=RemoteDashboardRoute)
 
 ROOT = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")).expanduser()
 STATE_DB_FALLBACK = ROOT / "state.db"
@@ -392,7 +412,7 @@ def quarantined(limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
 def search(
     q: str = Query("", min_length=1),
     limit: int = Query(10, ge=1, le=50),
-    include_archives: bool = Query(False),
+    include_archives: bool = Query(True),
     include_proposed: bool = Query(False),
 ) -> dict[str, Any]:
     if not q.strip():

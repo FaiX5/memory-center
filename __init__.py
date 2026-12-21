@@ -12,7 +12,9 @@ config.yaml under plugins.entries.memory_center.settings):
 
 The plugin writes only memory/ notes and version snapshots under
 _memory_center/versions. It never edits MEMORY.md, USER.md, transcripts or
-INDEX.md, never reads the request dump, and never stores credentials.
+INDEX.md and never reads the request dump. Credentials typed by the user are
+captured into the encrypted Secret Vault (if enabled) and replaced by opaque
+handles before dispatch/extraction; nothing is stored in plaintext memory.
 """
 
 from __future__ import annotations
@@ -260,6 +262,7 @@ def register(ctx: Any) -> dict:
     )
 
     ctx.register_hook("pre_llm_call", hooks.pre_llm_call)
+    ctx.register_hook("pre_gateway_dispatch", hooks.pre_gateway_dispatch)
     ctx.register_hook("post_tool_call", hooks.post_tool_call)
     ctx.register_hook("post_llm_call", hooks.post_llm_call)
 

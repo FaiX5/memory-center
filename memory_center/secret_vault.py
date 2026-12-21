@@ -83,6 +83,9 @@ class SecretItem:
     # Non-secret operator metadata (username/account name).  Optional so
     # pre-existing encrypted entries still decrypt without migration.
     username: str = ""
+    # "active" entries are usable with a grant; "pending" entries are stored
+    # (encrypted) but not usable until the service is confirmed.
+    status: str = "active"
 
 
 @dataclasses.dataclass
@@ -95,6 +98,7 @@ class SecretMeta:
     last_used_at: Optional[float]
     use_count: int
     username: str = ""
+    status: str = "active"
 
 
 def _now() -> float:
@@ -179,6 +183,22 @@ _SECRET_PATTERNS: Sequence[tuple[re.Pattern[str], str, Optional[int]]] = (
         1,
     ),
     (
+        # Natural language: "the password is ..." / "token is ...".
+        re.compile(
+            r"(?i)\b(?:password|passwd|passphrase)\s+(?:is|was|are)\s+['\"]?([^'\"\s;,]{6,})"
+        ),
+        "password",
+        1,
+    ),
+    (
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|apikey|token|secret|client[_-]?secret|access[_-]?key)"
+            r"\s+(?:is|was|are)\s+['\"]?([^'\"\s;,]{8,})"
+        ),
+        "labelled_secret",
+        1,
+    ),
+    (
         # Labelled assignment.  Catches api_key / token / password / client_secret
         # and similar; requires a value of at least 8 characters.
         re.compile(
@@ -187,7 +207,7 @@ _SECRET_PATTERNS: Sequence[tuple[re.Pattern[str], str, Optional[int]]] = (
             r"\s*(?::|=)\s*['\"]?([^'\"\s;,]{8,})"
         ),
         "labelled_secret",
-        2,
+        1,
     ),
 )
 
@@ -534,10 +554,13 @@ def add(
     label: str = "",
     kind: str = "manual",
     username: str = "",
+    status: str = "active",
 ) -> str:
     """Store *value* and return its handle.  Idempotent per value."""
     if not value:
         raise VaultError("cannot store an empty secret")
+    if status not in ("active", "pending"):
+        raise VaultError(f"invalid secret status: {status!r}")
     with _locked(_cfg_dict(cfg)):
         vault = _load(cfg, create_missing=True)
         handle = vault.handle_for(value)
@@ -563,6 +586,7 @@ def add(
             last_used_at=None,
             use_count=0,
             username=username or "",
+            status=status,
         )
         vault.items.append(item)
         vault.commit()
@@ -591,6 +615,7 @@ def list_meta(cfg: Any) -> list[SecretMeta]:
                 last_used_at=item.last_used_at,
                 use_count=item.use_count,
                 username=getattr(item, "username", ""),
+                status=getattr(item, "status", "active"),
             )
             for item in vault.items
         ]
@@ -622,6 +647,7 @@ def update(
     label: Optional[str] = None,
     kind: Optional[str] = None,
     username: Optional[str] = None,
+    status: Optional[str] = None,
 ) -> str:
     """Replace a secret's value (or update metadata only) and return its handle.
 
@@ -635,10 +661,12 @@ def update(
         old = vault.by_handle(handle)
         if old is None:
             raise VaultError("unknown secret handle")
+        if status is not None and status not in ("active", "pending"):
+            raise VaultError(f"invalid secret status: {status!r}")
         if value is None:
             # Metadata-only: no re-encryption, handle unchanged.  Grants stay
             # valid because the credential itself is unchanged.
-            if label is None and kind is None and username is None:
+            if label is None and kind is None and username is None and status is None:
                 return handle
             if label is not None:
                 old.label = label
@@ -646,6 +674,8 @@ def update(
                 old.kind = kind or old.kind
             if username is not None:
                 old.username = username
+            if status is not None:
+                old.status = status
             old.updated_at = _now()
             vault.commit()
             return handle
@@ -653,6 +683,7 @@ def update(
             raise VaultError("cannot store an empty secret")
         new_handle = vault.handle_for(value)
         now = _now()
+        new_status = old.status if status is None else status
         if new_handle == handle:
             if label is not None:
                 old.label = label
@@ -660,6 +691,7 @@ def update(
                 old.kind = kind or old.kind
             if username is not None:
                 old.username = username
+            old.status = new_status
             old.updated_at = now
             vault.commit()
             return handle
@@ -673,6 +705,7 @@ def update(
             last_used_at=old.last_used_at,
             use_count=old.use_count,
             username=old.username if username is None else username,
+            status=new_status,
         )
         vault.items = [
             item for item in vault.items if item.handle not in (handle, new_handle)

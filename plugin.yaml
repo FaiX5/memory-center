@@ -3,10 +3,12 @@ version: 0.1.0
 description: "Memory Center: lifecycle ledger, memory tools and bounded deterministic hooks. Disabled by default; enable with enabled: true."
 hooks:
   - pre_llm_call
+  - pre_gateway_dispatch
   - post_tool_call
   - post_llm_call
 provides_hooks:
   - pre_llm_call
+  - pre_gateway_dispatch
   - post_tool_call
   - post_llm_call
 provides_tools:

@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 from . import tools, native_sync
-from . import secret_auth, secret_vault
+from . import capture, secret_auth, secret_vault
 
 try:  # optional: the unified retriever is stdlib-only, but stay fail-open
     from . import retriever as _retriever
@@ -260,9 +260,22 @@ def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
     limit = max(1, min(max_results, 2 if len(message.split()) <= 8 else max_results))
     result: dict[str, Any] | None = None
     retriever_error = ""
-    if _retriever is not None:
+    from . import remote_client
+    if remote_client.enabled():
         try:
-            result = _retriever.retrieve(cfg, message, limit=limit)
+            remote = remote_client.tool("vault_search", {
+                "query": message, "limit": limit,
+                "include_archives": bool(cfg.pre_llm.get("include_archives", False)),
+                "include_notebook": bool(cfg.pre_llm.get("include_notebook", False)),
+            })
+            if remote.get("ok"):
+                result = {"ok": True, "mode": "remote_lexical", "results": remote.get("results", []), "counts": {}, "limit_requested": limit}
+        except Exception as exc:
+            log.debug("remote recall unavailable, using local lexical fallback: %s", exc)
+    if result is None and _retriever is not None and not remote_client.enabled():
+        semantic = bool((getattr(cfg, "pre_llm", {}) or {}).get("use_embeddings", False))
+        try:
+            result = _retriever.retrieve(cfg, message, limit=limit, semantic=semantic)
         except Exception as exc:
             retriever_error = str(exc)
             log.warning("unified retriever failed, using legacy lexical: %s", exc)
@@ -370,6 +383,76 @@ def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
     return {"context": context}
 
 
+async def pre_gateway_dispatch(event: Any, **kwargs: Any) -> dict[str, str] | None:
+    """Capture credentials before an inbound gateway message is dispatched.
+
+    This hook runs at ingress, before the message is committed and before the
+    model sees it, on gateway channels (Telegram, Discord, Slack, ...).  It is
+    NOT fired for local CLI/TUI/Desktop turns, so no capture-before-submission
+    claim is made for those channels (point 9).
+
+    Returns a rewrite with opaque handles, or None when nothing was captured.
+    On a vault write failure it refuses to dispatch rather than let plaintext
+    through.
+    """
+    cfg = _cfg()
+    if cfg is None or not cfg.enabled:
+        return None
+    if not cfg.secret_vault.get("enabled", False):
+        return None
+    if not cfg.secret_vault.get("auto_capture", True):
+        return None
+    try:
+        _secret_precheck(cfg)
+        text = getattr(event, "text", "") or ""
+        if not text.strip():
+            return None
+        is_bot = bool(getattr(getattr(event, "source", None), "is_bot", False))
+        # Snapshot existing handles BEFORE capturing so bot-origin downgrades
+        # only affect entries this message introduced (human messages skip
+        # this read to keep the ingress path cheap).
+        before = (
+            {m.handle: getattr(m, "status", "active") for m in secret_vault.list_meta(cfg)}
+            if is_bot
+            else {}
+        )
+        new_text, records = capture.process_text(text, cfg)
+        if not records:
+            # Confirmation turn: "sec_xxxx is for github".  Nothing to rewrite.
+            try:
+                capture.confirm_pending(text, cfg)
+            except Exception:
+                log.debug("pending confirmation check failed", exc_info=True)
+            return None
+        # Bot/automated origins cannot confirm ownership, so captures they
+        # introduce stay pending and unusable until a human confirms the
+        # service.  Pre-existing entries are left untouched.
+        if is_bot:
+            for record in records:
+                if record["status"] == "active" and before.get(record["handle"]) != "active":
+                    try:
+                        secret_vault.update(cfg, record["handle"], status="pending")
+                    except Exception:
+                        log.debug("could not downgrade bot-origin secret", exc_info=True)
+                    record["status"] = "pending"
+        pending = [record for record in records if record["status"] == "pending"]
+        if pending:
+            handles = ", ".join(record["handle"] for record in pending)
+            new_text = new_text.rstrip() + (
+                f"\n\n[pending secret {handles}; ask the user which service it belongs to]"
+            )
+        log.info(
+            "captured %d secret(s) before dispatch: active=%d pending=%d",
+            len(records),
+            len(records) - len(pending),
+            len(pending),
+        )
+        return {"action": "rewrite", "text": new_text}
+    except Exception:
+        log.warning("secret capture failed; refusing to dispatch uncaptured credential")
+        return {"action": "skip", "reason": "secret vault unavailable"}
+
+
 def post_tool_call(**kwargs: Any) -> None:
     cfg = _cfg()
     if cfg is None or not cfg.enabled:
@@ -470,12 +553,39 @@ def post_llm_call(**kwargs: Any) -> None:
     if cfg is None or not cfg.enabled:
         return None
     _archive_tick(cfg)
+    # Separate opt-in; never mutate Hermes state.db or suppress local extraction.
+    from . import remote_client
+    if remote_client.enabled() and os.environ.get("MEMORY_CENTER_SESSION_UPLOAD") == "1":
+        try:
+            from . import session_upload
+            from .archival import _state_db_path
+            from pathlib import Path
+            sid = str(kwargs.get("session_id") or kwargs.get("task_id") or "")
+            agent = os.environ.get("MEMORY_CENTER_AGENT_ID", "").strip()
+            if sid and agent:
+                checkpoint = Path(os.environ.get("MEMORY_CENTER_UPLOAD_CHECKPOINT", str(Path.home() / ".hermes/memory-center/upload-checkpoint.json")))
+                outcome = session_upload.upload(_state_db_path(cfg), checkpoint, agent, sid, cfg=cfg)
+                if not outcome.get("ok"):
+                    log.debug("session upload deferred: %s", outcome.get("error"))
+        except Exception as exc:
+            log.debug("session upload deferred: %s", exc)
     if not (cfg.automatic_extraction or {}).get("enabled", False):
         return None
     try:
         message = _user_message(kwargs)
         if not message:
             return None
+        # Capture at the last point before the turn is persisted into the
+        # extraction queue (Obsidian notes / RAG index).  The gateway ingress
+        # hook normally already rewrote the text; this is the safety net for
+        # channels that do not fire pre_gateway_dispatch (CLI/TUI/Desktop),
+        # where it happens after submission and is not claimed as pre-submission.
+        from .capture import process_text as _process_text
+
+        scrubbed, records = _process_text(message, cfg)
+        if records:
+            scrubbed = secret_vault.redact_text(scrubbed, secret_vault.all_values(cfg))
+            log.info("post_llm_call scrubbed %d secret(s) before extraction", len(records))
         session_id = str(kwargs.get("session_id") or kwargs.get("task_id") or "")
         if not session_id:
             # state.db sessions are keyed by a real session ID; without one the
@@ -489,7 +599,7 @@ def post_llm_call(**kwargs: Any) -> None:
         result = enqueue_turn(
             cfg,
             session_id=session_id,
-            user_message=message,
+            user_message=scrubbed,
             timestamp=kwargs.get("timestamp") or kwargs.get("created_at"),
             source="post_llm_call",
         )
