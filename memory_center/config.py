@@ -124,6 +124,8 @@ DEFAULTS: dict[str, Any] = {
         "max_files_per_job": 200,
         "max_retries": 5,
         "batch_size": 8,
+        "max_batch_tokens": 768,
+        "timeout_seconds": 180,
         "move_on_rename": True,
         "delete_missing": True,
         "allow_proposed": False,

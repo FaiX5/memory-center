@@ -109,9 +109,9 @@ class SemanticIndex:
         base_url: str = "http://10.10.10.11:8082",
         document_prefix: str = "search_document: ",
         query_prefix: str = "search_query: ",
-        timeout: float = 30.0,
+        timeout: float = 120.0,
         batch_size: int = 8,
-        max_batch_tokens: int = 2500,
+        max_batch_tokens: int = 1500,
         retries: int = 3,
         backoff: float = 0.5,
         max_chunk_tokens: int = 1600,
@@ -485,26 +485,24 @@ class SemanticIndex:
 
     def count(self, namespace: str) -> int:
         """Number of memories stored for ``namespace``."""
+        # NOTE: use the shared connection and do not close it. The semantic
+        # index keeps a long-lived connection; closing it here (as an earlier
+        # revision did) left self._conn pointing at a closed handle, and the
+        # next write failed with "Cannot operate on a closed database".
         conn = self._connect()
-        try:
-            return int(
-                conn.execute("SELECT COUNT(*) FROM memories WHERE namespace=?", (namespace,)).fetchone()[0]
-            )
-        finally:
-            conn.close()
+        return int(
+            conn.execute("SELECT COUNT(*) FROM memories WHERE namespace=?", (namespace,)).fetchone()[0]
+        )
 
     def count_source(self, namespace: str, source: str) -> int:
         """Number of chunks for one source (used for delete guards)."""
         conn = self._connect()
-        try:
-            return int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM memories WHERE namespace=? AND source=?",
-                    (namespace, source),
-                ).fetchone()[0]
-            )
-        finally:
-            conn.close()
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE namespace=? AND source=?",
+                (namespace, source),
+            ).fetchone()[0]
+        )
 
     def reconcile(
         self,

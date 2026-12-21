@@ -1,4 +1,8 @@
-# HANDOVER — Memory Center (Phase 5 complete, 2026-12-13)
+# HANDOVER — Memory Center (centralization in progress, 2026-12-21)
+
+**Megamind migration checkpoint (not cut over):** The full Obsidian vault was copied to `/home/admin/AI/Obsidian` on Megamind; an rsync checksum dry-run found no differences at transfer time. OptimusPrime's source remains intact and authoritative. An opt-in remote client adapter is staged in this plugin, and an authenticated Memory Center MCP/dashboard backend is staged at `/home/admin/memory-center-staging` on Megamind; no live service was switched or restarted. Staging-only tests cover dashboard routes, MCP handshake, synthetic writes and indexing. The incremental session-upload client and central ingest currently have a payload/acknowledgement mismatch under repair; do not enable them. Live SQLite databases, background routines, native state.db, and dashboard remain on OptimusPrime. Remaining cutover gates: contract integration, central processing, consistent live database transfer (including WAL), authenticated network smoke, frontend verification, and rollback-safe final sync. Existing unrelated uncommitted edits in this tree are intentionally preserved.
+
+# Historical handover — Memory Center (Phase 5 complete, 2026-12-13)
 
 **Status:** Phase 4 (real-model/cross-platform) and Phase 5 (5A existing-data
 compatibility, 5B functional regression, 5C deployment readiness, 5D
@@ -1597,3 +1601,39 @@ Operator restarted `hermes-gateway.service` and `hermes-dashboard.service` manua
 - Secret Vault: `secret_entry doctor` → enabled true, allow_assistant_run true, allow_private_origins false, 0 secrets, 0 grants, vault/key/grants files not yet created; `secret_entry list` → `No secrets stored.` No test credentials or grants were created.
 - Background workers: `hermes-gateway`, `hermes-dashboard`, `voice-listen` all active/running, NRestarts 0; no user timers or crontab jobs. No new workers or services were introduced.
 - Freeze: all checks PASS. Final commit is tagged `production-2026-12-15`. No further feature development; future changes only for actual usability defects or explicit requests.
+
+### 27 — Secret Vault audit 2026-12-18: origin, firing proof, channel coverage, persistence checks
+
+Scope: read-only audit plus isolated synthetic tests. No vault/key/grants/config/service changes and no redesign. Production vault still holds one entry.
+
+A. The pending item (metadata only)
+- handle `sec_2be65cb63f0210cd`; kind `generic_token`; label `unresolved`; status `pending`; created 2026-12-18 16:30:45 +04 (epoch 1797597045.0688548); plaintext length 65 chars. The value was never printed or dumped.
+
+B. Origin
+- The value occurs exactly once in persisted messages: `state.db` message id 44158, role `user`, session `20261218_162202_434efd12` (Telegram DM 5853835883, title "Raspberry Pi model inference or database use"), 2026-12-18 16:29:50 +04, offset 699 of 946 chars.
+- That message is an injected background-process completion notification for `proc_1ebb24570ac1` (exit 0), not a user-typed credential. The command probed ports on 192.168.8.177; the token is in the process-output/notification text.
+- The vault write at 16:30:45.068 is when the gateway turn processed the notification: detection stored the credential as pending and rewrote the model text with `{{SECRET:sec_2be65cb63f0210cd}}`. No other persisted message contains the value.
+
+C. Capture is running, not merely enabled
+- Real end-to-end evidence: the Telegram ingress detected the value, created the pending entry, and rewrote the model text (handle matches; entry created 16:30:45).
+- Isolated synthetic tests in a temp vault/key (removed afterwards; production untouched): `capture.process_text` created one `generic_token`/`unresolved`/`pending` entry and replaced the plaintext with `{{SECRET:<handle>}}`; `pre_gateway_dispatch` appended `[pending secret <handle>; ask the user which service it belongs to]`.
+- Limitation: the rewrite applies to the model text, not storage. `state.db` message 44158 and the Obsidian transcript still contain the original plaintext. Capture is an ingress filter, not a storage redactor.
+
+D. Channel coverage
+- Telegram: works pre-dispatch (proven by the real capture above).
+- CLI/TUI/Desktop: only the `post_llm_call` safety net, after the model has already seen the text. It scrubs the extraction queue but does not pre-redact and does not append the pending/ask-user suffix. No secure pre-submission capture is claimed for TUI/Desktop (matches `/home/admin/HANDOVER.md` phase 8).
+- Consequence: the "ask the user" guarantee exists only for gateway channels; CLI/Desktop cannot ask after the fact.
+
+E. Point 4 status
+- Mechanism verified for gateway (synthetic test shows the exact ask-user suffix).
+- Real incident: the pending instruction was in the model context, but no assistant reply asked which service the token belonged to; the entry remains `pending`. The operator was asked in this session which service it belongs to.
+- Until confirmed, the entry is unusable by design.
+
+F. Dashboard basic_auth persistence
+- The value exposed during this session's tool output is persisted in 157 locations: 14 config backups, 5 pruned tool-output cache files, 2 Obsidian files (`20261103_223711_8a8da74d.summaries.md` x9, `_memory_center/transcript_index.sqlite3` x9), and 84 unique `state.db` message rows (plus FTS mirror rows), across 32 sessions, 2026-11-03 22:58 → 2026-12-18 18:43, roles assistant/tool/user including the current session.
+- Treat the dashboard basic_auth secret as compromised and rotate it. No value is reproduced in this HANDOVER.
+- The captured credential also sits in plaintext in `state.db` msg 44158 and the Obsidian transcript; rotate/quarantine per operator decision. No redaction was performed.
+
+G. State
+- Production vault: 1 entry (`sec_2be65cb63f0210cd`, pending). Temp test dirs removed; no temp files left.
+- No changes to vault/key/grants/config/services; HANDOVER-only update.

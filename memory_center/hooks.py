@@ -260,7 +260,19 @@ def pre_llm_call(**kwargs: Any) -> dict[str, str] | str:
     limit = max(1, min(max_results, 2 if len(message.split()) <= 8 else max_results))
     result: dict[str, Any] | None = None
     retriever_error = ""
-    if _retriever is not None:
+    from . import remote_client
+    if remote_client.enabled():
+        try:
+            remote = remote_client.tool("vault_search", {
+                "query": message, "limit": limit,
+                "include_archives": bool(cfg.pre_llm.get("include_archives", False)),
+                "include_notebook": bool(cfg.pre_llm.get("include_notebook", False)),
+            })
+            if remote.get("ok"):
+                result = {"ok": True, "mode": "remote_lexical", "results": remote.get("results", []), "counts": {}, "limit_requested": limit}
+        except Exception as exc:
+            log.debug("remote recall unavailable, using local lexical fallback: %s", exc)
+    if result is None and _retriever is not None and not remote_client.enabled():
         semantic = bool((getattr(cfg, "pre_llm", {}) or {}).get("use_embeddings", False))
         try:
             result = _retriever.retrieve(cfg, message, limit=limit, semantic=semantic)
@@ -541,6 +553,22 @@ def post_llm_call(**kwargs: Any) -> None:
     if cfg is None or not cfg.enabled:
         return None
     _archive_tick(cfg)
+    # Separate opt-in; never mutate Hermes state.db or suppress local extraction.
+    from . import remote_client
+    if remote_client.enabled() and os.environ.get("MEMORY_CENTER_SESSION_UPLOAD") == "1":
+        try:
+            from . import session_upload
+            from .archival import _state_db_path
+            from pathlib import Path
+            sid = str(kwargs.get("session_id") or kwargs.get("task_id") or "")
+            agent = os.environ.get("MEMORY_CENTER_AGENT_ID", "").strip()
+            if sid and agent:
+                checkpoint = Path(os.environ.get("MEMORY_CENTER_UPLOAD_CHECKPOINT", str(Path.home() / ".hermes/memory-center/upload-checkpoint.json")))
+                outcome = session_upload.upload(_state_db_path(cfg), checkpoint, agent, sid, cfg=cfg)
+                if not outcome.get("ok"):
+                    log.debug("session upload deferred: %s", outcome.get("error"))
+        except Exception as exc:
+            log.debug("session upload deferred: %s", exc)
     if not (cfg.automatic_extraction or {}).get("enabled", False):
         return None
     try:

@@ -1304,6 +1304,23 @@ def _as_tool_result(handler: Callable[..., Any]) -> Callable[..., str]:
 
 
 def _register(ctx, name: str, description: str, handler, properties: dict[str, Any], required: list[str]) -> None:
+    # The remote transport is opt-in. Never fall back to a local write on failure.
+    from . import remote_client
+    if not name.startswith('secret_'):
+        original = handler
+
+        def _remote_wrapper(original_handler, tool_name):
+            def run(*args, **kwargs):
+                if not remote_client.enabled():
+                    return original_handler(*args, **kwargs)
+                bound = inspect.signature(original_handler).bind(*args, **kwargs)
+                bound.apply_defaults()
+                return remote_client.tool(tool_name, dict(bound.arguments))
+
+            run.__signature__ = inspect.signature(original_handler)
+            return run
+
+        handler = _remote_wrapper(original, name)
     ctx.register_tool(
         name=name,
         toolset="memory_center",

@@ -459,7 +459,8 @@ class Indexer:
                 model=target["model"],
                 base_url=target["url"],
                 batch_size=int(self.cfg.indexer.get("batch_size", 8)),
-                max_batch_tokens=int(self.cfg.indexer.get("max_batch_tokens", 2500)),
+                max_batch_tokens=int(self.cfg.indexer.get("max_batch_tokens", 1500)),
+                timeout=float(self.cfg.indexer.get("timeout_seconds", 120)),
                 retries=int(self.cfg.indexer.get("max_retries", 5)),
                 max_chunk_tokens=int(self.cfg.indexer.get("max_chunk_tokens", 1000)),
                 document_prefix=target.get("document_prefix") or "",
@@ -491,9 +492,9 @@ class Indexer:
                 self._embedder = HttpEmbedder(
                     base_url=url,
                     dimensions=int(self.cfg.indexer["dimensions"]),
-                    timeout=float(self.cfg.indexer.get("timeout_seconds", 30.0)),
+                    timeout=float(self.cfg.indexer.get("timeout_seconds", 120.0)),
                     batch_size=4,
-                    max_batch_tokens=2500,
+                    max_batch_tokens=1500,
                     document_prefix=str(self.cfg.indexer.get("document_prefix") or ""),
                     query_prefix=str(self.cfg.indexer.get("query_prefix") or ""),
                     retries=int(self.cfg.indexer.get("max_retries", 5)),
@@ -1161,11 +1162,78 @@ class Indexer:
         action = {"action": "index", "rel": rel, "old_rel": None, "sha256": info.get("sha256"), "reason": "queue"}
         return self._index_one(manifest, action, run_id)
 
+    @staticmethod
+    def _is_transient_error(error: str) -> bool:
+        """True when a failure is likely to recover on a later attempt."""
+        low = (error or "").lower()
+        markers = (
+            "embedunavailable",
+            "embedding request failed",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "temporarily unavailable",
+            "another indexer holds the manifest lock",
+            "manifest lock",
+            "busy",
+        )
+        return any(marker in low for marker in markers)
+
     def _drain_locked(self, manifest: dict[str, Any], *, max_items: int | None, reason: str, scan: bool) -> dict[str, Any]:
         run_id = f"drain_{int(self._clock())}_{len(manifest['runs'])}"
-        items = [q for q in manifest["queue"] if q.get("status") == "queued"]
+        # Reconcile stale failures for files that are already indexed; the scan
+        # still picks up content changes.  This keeps old failed entries from
+        # blocking an otherwise healthy run.
+        for item in manifest["queue"]:
+            if item.get("status") not in ("failed", "pending_repair", "dead"):
+                continue
+            entry = manifest["files"].get(item.get("ref"), {})
+            if entry.get("status") in ("indexed", "missing", "keep_missing", "deleted"):
+                # The file is indexed or intentionally gone: the queue entry is
+                # history, not real work.  Clear it so it cannot keep the
+                # manifest in complete_with_errors / complete_with_pending.
+                item["status"] = "done"
+                item["last_status"] = entry.get("status")
+                item["error"] = None
+                item["attempts"] = 0
+                item["reason"] = f"reconciled:{entry.get('status')}"
+                item["updated_at"] = utcnow()
+            elif not entry:
+                ref = item.get("ref")
+                # An orphan queue ref with no manifest entry and no target rows
+                # is provably stale; clear it.  A ref that is a live candidate
+                # is real work and must stay pending/dead for the repair/scan.
+                if (item.get("status") in ("dead", "pending_repair") and ref
+                        and ref not in self._candidates()
+                        and self._count_source(ref) == 0):
+                    item["status"] = "done"
+                    item["last_status"] = "missing"
+                    item["error"] = None
+                    item["attempts"] = 0
+                    item["reason"] = "reconciled:stale_no_target_rows"
+                    item["updated_at"] = utcnow()
+                elif item.get("status") == "failed":
+                    # A failed entry for a file the repair has not reached yet,
+                    # or an orphan queue entry.  Pending repair work, not a
+                    # permanent failure; the repair/scan will index it and this
+                    # clears.
+                    item["status"] = "pending_repair"
+                    item["last_status"] = "pending_repair"
+                    item["reason"] = "pending_repair:not_in_manifest"
+                    item["error"] = None
+                    item["attempts"] = 0
+                    item["updated_at"] = utcnow()
+                # pending_repair/dead with a live candidate stay as they are;
+                # the repair/stale-ref logic decides whether they are real.
+        items = [
+            q for q in manifest["queue"]
+            if q.get("status") in ("queued", "deferred")
+            and int(q.get("attempts") or 0) < int(self.cfg.indexer.get("max_retries", 5))
+        ]
         if max_items is not None:
             items = items[:max_items]
+        in_run = {id(q) for q in items}
         processed: list[dict[str, Any]] = []
         for item in items:
             item["status"] = "running"
@@ -1178,37 +1246,64 @@ class Indexer:
                 item["error"] = result.get("error")
                 item["updated_at"] = utcnow()
             except Exception as exc:  # noqa: BLE001
-                item["status"] = "failed"
-                item["last_status"] = "failed"
-                item["error"] = f"{type(exc).__name__}: {exc}"
+                error = f"{type(exc).__name__}: {exc}"
+                if self._is_transient_error(error) and int(item.get("attempts") or 0) < int(self.cfg.indexer.get("max_retries", 5)):
+                    item["status"] = "deferred"
+                    item["last_status"] = "deferred"
+                    item["reason"] = "deferred:transient"
+                else:
+                    item["status"] = "failed"
+                    item["last_status"] = "failed"
+                item["error"] = error
                 item["updated_at"] = utcnow()
-                result = {"status": "failed", "error": item["error"]}
+                result = {"status": item["status"], "error": error}
             processed.append(result)
         # Cap attempts; retry later rather than loop forever.
         for item in manifest["queue"]:
-            if item.get("status") == "failed":
+            if id(item) in in_run and item.get("status") in ("failed", "deferred"):
                 item["attempts"] = int(item.get("attempts") or 0) + 1
                 if int(item.get("attempts") or 0) > int(self.cfg.indexer.get("max_retries", 5)):
                     item["status"] = "dead"
         done = [q for q in manifest["queue"] if q.get("status") == "done"]
-        keep = [q for q in manifest["queue"] if q.get("status") in ("queued", "running", "failed", "dead")]
+        keep = [q for q in manifest["queue"] if q.get("status") in ("queued", "running", "failed", "deferred", "dead", "pending_repair")]
         manifest["queue"] = (keep + done[-QUEUE_KEEP:])[-QUEUE_KEEP:]
         if not scan:
+            failed = sum(1 for q in manifest["queue"] if q.get("status") == "failed")
+            deferred = sum(1 for q in manifest["queue"] if q.get("status") == "deferred")
+            dead = sum(1 for q in manifest["queue"] if q.get("status") == "dead")
+            pending = sum(1 for q in manifest["queue"] if q.get("status") == "pending_repair")
+            if failed or dead:
+                status = "complete_with_errors"
+            elif pending:
+                status = "complete_with_pending"
+            elif deferred:
+                status = "deferred"
+            else:
+                status = "complete"
             summary = {
                 "run_id": run_id,
                 "started_at": utcnow(),
                 "finished_at": utcnow(),
-                "status": "complete" if all(p.get("status") != "failed" for p in processed) else "complete_with_errors",
+                "status": status,
                 "reason": reason,
-                "counts": {"queued": len(items), "processed": len(processed), "failed": sum(1 for p in processed if p.get("status") == "failed")},
+                "counts": {
+                    "queued": len(items),
+                    "processed": len(processed),
+                    "failed": failed,
+                    "deferred": deferred,
+                    "dead": dead,
+                    "pending_repair": pending,
+                    "processed_failed": sum(1 for p in processed if p.get("status") == "failed"),
+                    "processed_deferred": sum(1 for p in processed if p.get("status") == "deferred"),
+                },
                 "items": processed,
             }
             manifest["last_run"] = summary
             manifest["runs"] = (manifest["runs"] + [summary])[-RUNS_KEEP:]
-            manifest["status"] = "idle"
+            manifest["status"] = "idle" if status == "complete" else status
             manifest["run_id"] = None
             self._save(manifest)
-            return {"ok": summary["status"] == "complete", "status": summary["status"], "summary": summary, "processed": processed}
+            return {"ok": status in ("complete", "complete_with_pending"), "status": status, "summary": summary, "processed": processed}
 
         # run_job cannot be called while the lock is held; run the scan inline.
         scan_result = self._run_locked(
@@ -1220,28 +1315,51 @@ class Indexer:
             allow_deletes=bool(self.cfg.indexer.get("delete_missing", True)),
             allow_moves=bool(self.cfg.indexer.get("move_on_rename", True)),
         )
+        failed = sum(1 for q in manifest["queue"] if q.get("status") == "failed")
+        deferred = sum(1 for q in manifest["queue"] if q.get("status") == "deferred")
+        dead = sum(1 for q in manifest["queue"] if q.get("status") == "dead")
+        pending = sum(1 for q in manifest["queue"] if q.get("status") == "pending_repair")
+        scan_ok = bool(scan_result.get("ok", False))
+        scan_status = scan_result.get("status")
+        if not scan_ok and scan_status == "busy":
+            status = "busy"
+        elif failed or dead:
+            status = "complete_with_errors"
+        elif pending:
+            status = "complete_with_pending"
+        elif deferred:
+            status = "deferred"
+        elif scan_ok:
+            status = "complete"
+        else:
+            status = "complete_with_errors"
         summary = {
             "run_id": run_id,
             "started_at": utcnow(),
             "finished_at": utcnow(),
-            "status": "complete" if all(p.get("status") != "failed" for p in processed) and scan_result.get("ok", False) else "complete_with_errors",
+            "status": status,
             "reason": reason,
             "counts": {
                 "queued": len(items),
                 "processed": len(processed),
-                "failed": sum(1 for p in processed if p.get("status") == "failed"),
-                "scan_status": scan_result.get("status"),
-                "scan_ok": scan_result.get("ok", False),
+                "failed": failed,
+                "deferred": deferred,
+                "dead": dead,
+                "pending_repair": pending,
+                "processed_failed": sum(1 for p in processed if p.get("status") == "failed"),
+                "processed_deferred": sum(1 for p in processed if p.get("status") == "deferred"),
+                "scan_status": scan_status,
+                "scan_ok": scan_ok,
             },
             "items": processed,
             "scan": scan_result.get("summary"),
         }
         manifest["last_run"] = summary
         manifest["runs"] = (manifest["runs"] + [summary])[-RUNS_KEEP:]
-        manifest["status"] = "complete" if summary["status"] == "complete" else "complete_with_errors"
+        manifest["status"] = "idle" if status == "complete" else status
         manifest["run_id"] = None
         self._save(manifest)
-        return {"ok": summary["status"] == "complete", "status": summary["status"], "summary": summary, "processed": processed, "scan": scan_result}
+        return {"ok": status in ("complete", "complete_with_pending"), "status": status, "summary": summary, "processed": processed, "scan": scan_result}
 
     def drain(self, *, max_items: int | None = None, reason: str = "queue_drain", scan: bool = True) -> dict[str, Any]:
         """Process queued notes, then run one incremental scan for external changes."""
@@ -1502,7 +1620,12 @@ class Indexer:
         return {"ok": True, "upgraded": True, "fingerprint": self.fingerprint_state(manifest)}
 
     def _clear_queue_ref(self, queue_id: Any, run_id: str) -> bool:
-        """Mark one queue entry dead, but only after its source rows are gone."""
+        """Mark one queue entry done, but only after its source rows are gone.
+
+        The entry is history for a ref that is not a candidate and has zero
+        rows in the target; marking it done (rather than dead) keeps the queue
+        from accumulating stale entries while the drain is gated.
+        """
         rel = None
         with _manifest_lock(self.manifest_path):
             manifest = self._load()
@@ -1517,8 +1640,10 @@ class Indexer:
                 return False
             for item in manifest.get("queue") or []:
                 if str(item.get("id")) == str(queue_id):
-                    item["status"] = "dead"
-                    item["error"] = "stale queue ref: no rows in target index"
+                    item["status"] = "done"
+                    item["last_status"] = "done"
+                    item["error"] = None
+                    item["reason"] = "reconciled:stale_queue_ref_no_target_rows"
                     item["updated_at"] = utcnow()
                     item["run_id"] = run_id
             self._save(manifest)
